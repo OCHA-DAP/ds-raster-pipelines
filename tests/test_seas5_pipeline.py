@@ -67,7 +67,7 @@ def mars_dataset(var_name, value, issued_dates, forecast_months, n_members=3):
         },
     )
     # cfgrib returns a requested-but-single coordinate as a scalar, not a dimension
-    return ds.squeeze(["time", "forecastMonth"]) if 1 in shape[1:3] else ds
+    return ds.squeeze([d for d in ("time", "forecastMonth") if ds.sizes[d] == 1])
 
 
 @pytest.fixture
@@ -255,3 +255,27 @@ def test_t2m_requires_a_year_range(t2m_pipeline):
     t2m_pipeline.start_year = None
     with pytest.raises(ValueError, match="--start-year and --end-year"):
         t2m_pipeline.run_pipeline()
+
+
+def test_process_mars_file_with_single_issue_and_several_forecast_months(
+    t2m_pipeline,
+):
+    # The shape of every partial request for a recent issue
+    ds = mars_dataset("t2m", 273.15, ["2026-06-01"], [1, 2, 3])
+    assert "time" not in ds.dims and "forecastMonth" in ds.dims
+
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        t2m_pipeline.process_data("t2m_2026-06_fc1-3.grib", 2026)
+
+    written = sorted(p.name for p in t2m_pipeline.local_processed_dir.glob("*.tif"))
+    assert written == [
+        "t2m_em_i2026-06-01_lt0.tif",
+        "t2m_em_i2026-06-01_lt1.tif",
+        "t2m_em_i2026-06-01_lt2.tif",
+    ]
+
+
+def test_single_issue_mars_request_without_forecast_months_raises(precip_pipeline):
+    # e.g. a precipitation --backfill that finds a gap before the delivery started
+    with pytest.raises(ValueError, match="needs the list of forecast months"):
+        precip_pipeline._generate_raw_filename(2020, issued_month=3, fc_month=4)

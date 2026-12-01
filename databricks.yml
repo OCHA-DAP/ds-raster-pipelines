@@ -96,6 +96,9 @@ resources:
               - "{{job.parameters.start_year}}"
               - --end-year
               - "{{job.parameters.end_year}}"
+              # Reuse raw GRIBs already saved to blob, so a rerun to top up
+              # recent issues does not queue the completed years again
+              - --use-cache
           # Same libraries as the Run SEAS5 job, plus the affine pin that
           # run_pipeline.py asks job configs to carry.
           libraries:

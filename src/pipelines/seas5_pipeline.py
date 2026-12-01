@@ -67,6 +67,11 @@ class SEAS5Pipeline(Pipeline):
             return f"T8L{issued_month:02}010000{fc_month:02}______1.grib"
         elif issued_month is None:
             return f"{self.variable['raw_prefix']}_{year}.grib"
+        elif not fc_months:
+            raise ValueError(
+                f"A MARS request for a single issue month ({year}-{issued_month:02}) "
+                "needs the list of forecast months to retrieve (fc_months)."
+            )
         else:
             # A MARS request for one issue date and only some of its forecast months.
             # The forecast months are in the name so that a cached file is never
