@@ -131,17 +131,17 @@ class SEAS5Pipeline(Pipeline):
             {"tprate": "total precipitation", "latitude": "y", "longitude": "x"}
         )
 
-        # Picking up dates from file metadata and checking year
-        date_issued = pd.Timestamp(ds_mean['time'].values)
-
-        # For more context: https://knowledge.base.unocha.org/wiki/spaces/DSCI/pages/4606656519/Help+How+do+I+interpret+the+valid_date+attribute # noqa
-        date_valid = pd.Timestamp(ds_mean['valid_time'].values) - pd.DateOffset(months=1)
-
-        if date_issued.year != year:
-            raise ValueError(f"Year mismatch: The year in the file {date_issued.year} and the current year {year} do not match.") # noqa
-
         # Data coming from the AWS S3 bucket is structured slightly differently
         if year >= 2024:
+            # Picking up dates from file metadata and checking year
+            date_issued = pd.Timestamp(ds_mean['time'].values)
+
+            # For more context: https://knowledge.base.unocha.org/wiki/spaces/DSCI/pages/4606656519/Help+How+do+I+interpret+the+valid_date+attribute # noqa
+            date_valid = pd.Timestamp(ds_mean['valid_time'].values) - pd.DateOffset(months=1)
+
+            if date_issued.year != year:
+                raise ValueError(f"Year mismatch: The year in the file {date_issued.year} and the current year {year} do not match.") # noqa
+
             ds_mean, filename = self.process_after_2024(
                 ds_mean, date_issued, date_valid
             )
@@ -149,6 +149,18 @@ class SEAS5Pipeline(Pipeline):
 
         # This data will be coming from the MARS API
         else:
+            # A MARS file holds several issue dates and forecast months, so `time`
+            # and `forecastMonth` are dimensions here (and there is no `valid_time`).
+            # A request for a single issue date or forecast month comes back with
+            # that coordinate as a scalar, so restore it as a dimension.
+            for dim in ("time", "forecastMonth"):
+                if dim not in ds_mean.dims:
+                    ds_mean = ds_mean.expand_dims(dim)
+
+            file_years = set(pd.DatetimeIndex(ds_mean.time.values).year)
+            if file_years != {year}:
+                raise ValueError(f"Year mismatch: The years in the file {sorted(file_years)} and the requested year {year} do not match.") # noqa
+
             issued_dates = ds_mean.time.values
             forecast_months = ds_mean.forecastMonth.values
             for issued_date in issued_dates:
