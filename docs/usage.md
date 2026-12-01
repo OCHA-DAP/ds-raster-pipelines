@@ -30,6 +30,7 @@ These options are available for both pipelines:
 - `--start-year YEAR`: Start year for data processing. Min 1981.
 - `--end-year YEAR`: End year for data processing. Max 2024.
 - `--update`: Get data from **this month** if available
+- `--variable {precip,t2m}`: Variable to retrieve (default: precip). `t2m` (2 metre temperature) comes from the MARS archive only, so it needs `--start-year` and `--end-year` and does not support `--update` or `--backfill`. Forecast months that MARS has not released yet are skipped and listed in the log; rerun the same years later to pick them up.
 
 ## IMERG Options
 
@@ -77,6 +78,11 @@ These options are available for both pipelines:
 6. Run FloodScan pipeline to generate the baseline file using the 10 years prior to year parameter (2024 in this case):
    ```
    python run_pipeline.py floodscan --mode prod --baseline-update 2024
+   ```
+
+7. Retrieve SEAS5 2 metre temperature from MARS for 2016-2020 and save in dev storage:
+   ```
+   python run_pipeline.py seas5 --variable t2m --mode dev --start-year 2016 --end-year 2020
    ```
 
 Note: Ensure you have set up the necessary environment variables and dependencies before running the pipelines.
