@@ -1,0 +1,133 @@
+# Databricks Asset Bundle for ds-raster-pipelines.
+#
+# This bundle defines ONE job: the manual backfill of SEAS5 2 metre temperature
+# from the ECMWF MARS archive. The four scheduled jobs of this repo (Run ERA5,
+# Run SEAS5, Run IMERG, Run FloodScan) are still configured in the workspace UI
+# and are NOT managed here; deploying this bundle does not touch them.
+#
+#   databricks bundle validate -t dev -p DEFAULT
+#   databricks bundle deploy   -t dev -p DEFAULT --var git_branch=<branch>
+#   databricks bundle run seas5_t2m_mars_backfill -t dev -p DEFAULT \
+#       --params start_year=2016,end_year=2016
+#
+# The two dev/prod axes: the bundle TARGET says where the job is deployed
+# (dev = "[dev <user>]"-prefixed copy), the `mode` job parameter says which
+# storage account the pipeline writes to (run_pipeline.py --mode).
+
+bundle:
+  name: ds-raster-pipelines
+
+variables:
+  mode:
+    description: "Storage the pipeline writes to (run_pipeline.py --mode): dev or prod. Set per target below."
+    default: dev
+  git_branch:
+    description: "Branch the job clones each run. Override for a feature test."
+    default: main
+
+resources:
+  jobs:
+    seas5_t2m_mars_backfill:
+      name: SEAS5 2m Temperature MARS Backfill
+      description: >-
+        Backfill SEAS5 2m temperature COGs from the [ECMWF MARS archive](https://www.ecmwf.int/en/forecasts/access-forecasts/access-archive-datasets).
+
+      # Discovery tags read by the team pipeline registry. Hazard-agnostic, so
+      # no hazard key.
+      tags:
+        databricks: job
+        type: dataset-ingest
+        kb: raster-pipelines
+        output_blob: raster/seas5-t2m/monthly/processed
+
+      permissions:
+        - group_name: dsci
+          level: CAN_MANAGE
+
+      git_source:
+        git_provider: gitHub
+        git_url: https://github.com/OCHA-DAP/ds-raster-pipelines.git
+        git_branch: ${var.git_branch}
+
+      # No schedule: this is run by hand. MARS releases a forecast month only
+      # once the month it covers has ended, so the latest issues come back
+      # incomplete; rerun the recent years to pick up newly released
+      # lead-times. The run log lists what was held back.
+      max_concurrent_runs: 1
+
+      parameters:
+        - name: mode
+          default: ${var.mode}
+        # One MARS request per fully released year, each of which waits in the
+        # MARS queue. Run a few years at a time to stay inside the timeout.
+        - name: start_year
+          default: "1981"
+        - name: end_year
+          default: "1985"
+
+      job_clusters:
+        - job_cluster_key: main
+          new_cluster:
+            # Job Compute (single node) policy: one VM, with the blob and ECMWF
+            # credentials injected as environment variables. Do not add
+            # num_workers or secrets in spark_env_vars.
+            policy_id: "0017962FF5D1E3B9"
+            apply_policy_default_values: true
+            spark_version: "18.x-scala2.13"
+            # DS3_v2 (4 vCPU, 14 GB) is the default and what Run SEAS5 uses. A
+            # year of 51 global members is about 7 GB in memory; if a run is
+            # OOM-killed, move to Standard_E4ads_v5 and record the date here.
+            node_type_id: "Standard_DS3_v2"
+            data_security_mode: SINGLE_USER
+
+      tasks:
+        - task_key: backfill_seas5_t2m
+          job_cluster_key: main
+          spark_python_task:
+            python_file: run_pipeline.py
+            source: GIT
+            parameters:
+              - seas5
+              - --variable
+              - t2m
+              - --mode
+              - "{{job.parameters.mode}}"
+              - --start-year
+              - "{{job.parameters.start_year}}"
+              - --end-year
+              - "{{job.parameters.end_year}}"
+          # Same libraries as the Run SEAS5 job, plus the affine pin that
+          # run_pipeline.py asks job configs to carry.
+          libraries:
+            - pypi: {package: "xarray==2024.3.0"}
+            - pypi: {package: "ecmwf-api-client==1.6.3"}
+            - pypi: {package: "python-dotenv"}
+            - pypi: {package: "azure-storage-blob==12.20.0"}
+            - pypi: {package: "adlfs"}
+            - pypi: {package: "cfgrib"}
+            - pypi: {package: "rioxarray"}
+            - pypi: {package: "s3fs"}
+            - pypi: {package: "coloredlogs==15.0.1"}
+            - pypi: {package: "PyYAML==6.0.2"}
+            - pypi: {package: "numpy==1.26.4"}
+            - pypi: {package: "cdsapi==0.7.3"}
+            - pypi: {package: "affine==2.4.0"}
+          timeout_seconds: 43200   # 12 h: fail loudly rather than wait on a stuck MARS request
+          max_retries: 0           # a retry would re-queue every MARS request
+
+targets:
+  dev:
+    mode: development       # prefixes the job name with "[dev <user>]"
+    default: true
+    workspace:
+      profile: DEFAULT
+    variables:
+      mode: dev
+
+  prod:
+    mode: production
+    workspace:
+      profile: DEFAULT
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      mode: prod
