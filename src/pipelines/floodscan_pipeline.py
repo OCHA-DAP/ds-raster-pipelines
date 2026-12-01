@@ -28,6 +28,8 @@ MFED = "MFED"
 
 # Each 90-day zip covers the 90 days up to and including the date in its filename
 DAYS_IN_90_DAYS_FILE = 90
+# How many archived zip pairs to try for one date before treating it as missing
+MAX_ZIPS_TRIED_PER_DATE = 3
 
 
 def _as_date(value):
@@ -215,14 +217,6 @@ class FloodScanPipeline(Pipeline):
         da = da.rio.write_crs("EPSG:4326", inplace=False)
         return da
 
-    def process_historical_data(self, filepath, date, band_type):
-        self.logger.info(f"Processing historical {band_type} data from {date}")
-        ds, da, _ = self.open_historical_band(filepath, band_type)
-        try:
-            return self.format_historical_slice(da.sel({"time": date}).load(), date)
-        finally:
-            ds.close()
-
     def open_historical_datasets(self, regions):
         opened = {}
         for region in regions:
@@ -271,6 +265,7 @@ class FloodScanPipeline(Pipeline):
         zip_pairs = self._get_90_days_filenames_for_dates(dates=dates, region=region)
         files = {}
         unavailable = set()
+        tries = {}
 
         while True:
             remaining = wanted - files.keys() - unavailable
@@ -281,11 +276,12 @@ class FloodScanPipeline(Pipeline):
                 pair for pair in zip_pairs
                 if pair["date"] - timedelta(days=DAYS_IN_90_DAYS_FILE - 1) <= earliest <= pair["date"]
             ]
-            if not candidates:
+            if not candidates or tries.get(earliest, 0) >= MAX_ZIPS_TRIED_PER_DATE:
                 unavailable.add(earliest)
                 continue
             zip_pair = max(candidates, key=lambda pair: pair["date"])
             zip_pairs.remove(zip_pair)
+            tries[earliest] = tries.get(earliest, 0) + 1
 
             filepath = self.fetch_90_days_zip_pair(zip_pair)
             if filepath is None:
@@ -639,14 +635,12 @@ class FloodScanPipeline(Pipeline):
                 sfed = self.process_data(files[0], band_type=SFED)
                 mfed = self.process_data(files[1], band_type=MFED)
             region_das[region] = xr.merge([sfed, mfed])
+            if region == "africa":
+                self.save_processed_data(region_das[region], self._generate_processed_filename(date=date))
 
         if not region_das:
             self.logger.warning(f"No data found for date: {date.date()}")
             return
-
-        # Also saving the unmerged africa geotif
-        if "africa" in region_das:
-            self.save_processed_data(region_das["africa"], self._generate_processed_filename(date=date))
 
         missing = [region for region in REGIONS if region not in region_das]
         if missing:
