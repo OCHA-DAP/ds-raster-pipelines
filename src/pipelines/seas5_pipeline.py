@@ -1,5 +1,5 @@
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 
 import fsspec
 import numpy as np
@@ -9,6 +9,8 @@ from ecmwfapi import ECMWFService
 
 from ..utils import leadtime_utils, raster_utils
 from .pipeline import Pipeline
+
+MAX_FORECAST_MONTHS = 7
 
 # Converts the ensemble mean from the unit in the GRIB to the unit in the COG,
 # keyed by the `variable.name` in the pipeline config
@@ -58,16 +60,26 @@ class SEAS5Pipeline(Pipeline):
             return "aws"
         return "mars"
 
-    def _generate_raw_filename(self, year, issued_month=None, fc_month=None):
+    def _generate_raw_filename(
+        self, year, issued_month=None, fc_month=None, fc_months=None
+    ):
         if self._source(year) == "aws":
             return f"T8L{issued_month:02}010000{fc_month:02}______1.grib"
-        else:
+        elif issued_month is None:
             return f"{self.variable['raw_prefix']}_{year}.grib"
+        else:
+            # A MARS request for one issue date and only some of its forecast months.
+            # The forecast months are in the name so that a cached file is never
+            # mistaken for a later, more complete request.
+            return (
+                f"{self.variable['raw_prefix']}_{year}-{issued_month:02}"
+                f"_fc{fc_months[0]}-{fc_months[-1]}.grib"
+            )
 
     def _generate_processed_filename(self, issued_date, leadtime):
         return f"{self.variable['processed_prefix']}_em_i{issued_date}_lt{leadtime}.tif"
 
-    def query_api(self, year, issued_month=None, fc_month=None):
+    def query_api(self, year, issued_month=None, fc_month=None, fc_months=None):
         if self._source(year) == "aws":
             filename = self._generate_raw_filename(year, issued_month, fc_month)
             aws_filename = filename.split(".")[0]  # File on AWS doesn't have `.grib`
@@ -77,7 +89,9 @@ class SEAS5Pipeline(Pipeline):
                 with open(self.local_raw_dir / filename, "wb") as temp_file:
                     temp_file.write(f.read())
         else:
-            filename = self._generate_raw_filename(year)
+            filename = self._generate_raw_filename(
+                year, issued_month=issued_month, fc_months=fc_months
+            )
             bbox_str = "/".join(
                 [
                     str(round(coord, 1))
@@ -89,8 +103,9 @@ class SEAS5Pipeline(Pipeline):
                     ]
                 ]
             )
-            start_date = pd.to_datetime(f"{year}-01-01")
-            end_date = pd.to_datetime(f"{year}-12-01")
+            # All issue dates in the year, unless a single issue month is requested
+            start_date = pd.to_datetime(f"{year}-{issued_month or 1:02}-01")
+            end_date = pd.to_datetime(f"{year}-{issued_month or 12:02}-01")
             date_range = pd.date_range(start=start_date, end=end_date, freq="MS")
             dates_use = "/".join([date.strftime("%Y-%m-%d") for date in date_range])
 
@@ -107,7 +122,9 @@ class SEAS5Pipeline(Pipeline):
                     "class": "od",  # operational archive
                     "date": dates_use,
                     "expver": "0001",  # model version
-                    "fcmonth": "1/2/3/4/5/6/7",  # forecast months
+                    "fcmonth": "/".join(
+                        str(m) for m in fc_months or range(1, MAX_FORECAST_MONTHS + 1)
+                    ),  # forecast months
                     "levtype": "sfc",  # surface horizontal level
                     "method": "1",
                     "area": bbox_str,
@@ -242,6 +259,68 @@ class SEAS5Pipeline(Pipeline):
         )
         return ds_mean, filename
 
+    def _now(self):
+        return datetime.now(timezone.utc)
+
+    def run_mars_archive(self):
+        """
+        Retrieves every issue from `start_year` to `end_year` from the MARS archive.
+
+        MARS only releases a forecast month once the month it covers has ended
+        (see `leadtime_utils.retrievable_forecast_months`), so recent issues are
+        incomplete. A year where everything is released is retrieved in one
+        request. Otherwise each issue is requested separately with only its
+        released forecast months, and the ones held back are reported. Rerun
+        later to pick those up.
+        """
+        if self.is_update or self.backfill:
+            raise ValueError(
+                f"'{self.variable['name']}' is only retrieved from the MARS archive, "
+                "which does not hold the latest forecast, so --update and --backfill "
+                "are not supported. Use --start-year and --end-year."
+            )
+        if self.start_year is None or self.end_year is None:
+            raise ValueError("--start-year and --end-year are both required.")
+
+        now = self._now()
+        all_fc_months = list(range(1, MAX_FORECAST_MONTHS + 1))
+        withheld = []
+        self.logger.info(
+            f"Retrieving SEAS5 {self.variable['name']} from MARS "
+            f"from {self.start_year} to {self.end_year}..."
+        )
+        for year in range(self.start_year, self.end_year + 1):
+            released = {
+                month: leadtime_utils.retrievable_forecast_months(
+                    year, month, now, MAX_FORECAST_MONTHS
+                )
+                for month in range(1, 13)
+            }
+            if all(fc_months == all_fc_months for fc_months in released.values()):
+                raw_filename = self.get_raw_data(year=year)
+                self.process_data(raw_filename, year)
+                continue
+
+            for month, fc_months in released.items():
+                withheld += [
+                    f"i{year}-{month:02}_lt{fc_month - 1}"
+                    for fc_month in all_fc_months
+                    if fc_month not in fc_months
+                ]
+                if not fc_months:
+                    continue
+                raw_filename = self.get_raw_data(
+                    year=year, issued_month=month, fc_months=fc_months
+                )
+                self.process_data(raw_filename, year)
+
+        if withheld:
+            self.logger.info(
+                f"{len(withheld)} issue/leadtime combinations are not yet released "
+                f"by MARS and were not retrieved: {', '.join(withheld)}"
+            )
+        self.logger.info(f"Completed SEAS5 {self.variable['name']} MARS retrieval.")
+
     def run_pipeline(self):
         today = datetime.today()
         cur_year = today.year
@@ -249,6 +328,11 @@ class SEAS5Pipeline(Pipeline):
         max_leadtime_months = 7
 
         self.logger.info(f"Running SEAS5 pipeline in {self.mode} mode...")
+
+        # A variable with no real-time delivery only ever comes from the archive
+        if self.variable["realtime_start_year"] is None:
+            self.run_mars_archive()
+            return
 
         if self.backfill:
             self.logger.info("Checking for missing data and backfilling if needed...")

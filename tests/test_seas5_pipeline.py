@@ -1,4 +1,5 @@
-from unittest.mock import patch
+from datetime import datetime, timezone
+from unittest.mock import call, patch
 
 import numpy as np
 import pandas as pd
@@ -184,3 +185,73 @@ def test_unknown_variable_is_rejected(tmp_path, monkeypatch):
     variable = dict(load_pipeline_config("seas5")["variable"], name="wind")
     with pytest.raises(ValueError, match="No unit conversion defined"):
         make_pipeline(tmp_path, monkeypatch, variable=variable)
+
+
+@patch("src.pipelines.seas5_pipeline.SEAS5Pipeline.process_data")
+@patch("src.pipelines.seas5_pipeline.SEAS5Pipeline.get_raw_data")
+def test_t2m_run_requests_only_released_forecast_months(
+    mock_get_raw_data, mock_process_data, t2m_pipeline
+):
+    t2m_pipeline.start_year, t2m_pipeline.end_year = 2025, 2026
+    now = datetime(2026, 12, 1, 20, tzinfo=timezone.utc)
+    with patch.object(t2m_pipeline, "_now", return_value=now):
+        t2m_pipeline.run_pipeline()
+
+    # 2025 is fully released: one request for the whole year.
+    # 2026: issues up to April are complete, then one fewer forecast month per
+    # issue, and nothing yet for November or December.
+    assert mock_get_raw_data.call_args_list == [
+        call(year=2025),
+        call(year=2026, issued_month=1, fc_months=[1, 2, 3, 4, 5, 6, 7]),
+        call(year=2026, issued_month=2, fc_months=[1, 2, 3, 4, 5, 6, 7]),
+        call(year=2026, issued_month=3, fc_months=[1, 2, 3, 4, 5, 6, 7]),
+        call(year=2026, issued_month=4, fc_months=[1, 2, 3, 4, 5, 6, 7]),
+        call(year=2026, issued_month=5, fc_months=[1, 2, 3, 4, 5, 6]),
+        call(year=2026, issued_month=6, fc_months=[1, 2, 3, 4, 5]),
+        call(year=2026, issued_month=7, fc_months=[1, 2, 3, 4]),
+        call(year=2026, issued_month=8, fc_months=[1, 2, 3]),
+        call(year=2026, issued_month=9, fc_months=[1, 2]),
+        call(year=2026, issued_month=10, fc_months=[1]),
+    ]
+    assert mock_process_data.call_count == 11
+
+
+def test_partial_mars_request_is_named_and_built_from_its_forecast_months(
+    t2m_pipeline,
+):
+    assert (
+        t2m_pipeline._generate_raw_filename(2026, issued_month=6, fc_months=[1, 2, 3])
+        == "t2m_2026-06_fc1-3.grib"
+    )
+    with patch.object(t2m_pipeline, "server") as mock_server:
+        t2m_pipeline.query_api(2026, issued_month=6, fc_months=[1, 2, 3])
+    request, target = mock_server.execute.call_args.args
+    assert request["date"] == "2026-06-01"
+    assert request["fcmonth"] == "1/2/3"
+    assert request["param"] == "167.128"
+    assert target.name == "t2m_2026-06_fc1-3.grib"
+
+
+def test_full_year_precip_mars_request_is_unchanged(precip_pipeline):
+    with patch.object(precip_pipeline, "server") as mock_server:
+        precip_pipeline.query_api(2016)
+    request, target = mock_server.execute.call_args.args
+    assert request["date"] == "/".join(f"2016-{m:02}-01" for m in range(1, 13))
+    assert request["fcmonth"] == "1/2/3/4/5/6/7"
+    assert request["param"] == "228.172"
+    assert request["number"] == "/".join(str(i) for i in range(25))
+    assert target.name == "tprate_2016.grib"
+
+
+@pytest.mark.parametrize("flag", ["is_update", "backfill"])
+def test_t2m_rejects_update_and_backfill(t2m_pipeline, flag):
+    # The archive never holds the latest forecast, so these modes cannot work
+    setattr(t2m_pipeline, flag, True)
+    with pytest.raises(ValueError, match="only retrieved from the MARS archive"):
+        t2m_pipeline.run_pipeline()
+
+
+def test_t2m_requires_a_year_range(t2m_pipeline):
+    t2m_pipeline.start_year = None
+    with pytest.raises(ValueError, match="--start-year and --end-year"):
+        t2m_pipeline.run_pipeline()
