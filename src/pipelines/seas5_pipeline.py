@@ -10,6 +10,16 @@ from ecmwfapi import ECMWFService
 from ..utils import leadtime_utils, raster_utils
 from .pipeline import Pipeline
 
+# Converts the ensemble mean from the unit in the GRIB to the unit in the COG,
+# keyed by the `variable.name` in the pipeline config
+UNIT_CONVERSIONS = {
+    # Total precipitation rate (m/s) to mm/day. See `tprate` description here:
+    # https://codes.ecmwf.int/grib/param-db/260048
+    "precip": lambda ds: ds * 1000 * 3600 * 24,
+    # 2 metre temperature, Kelvin to degrees Celsius
+    "t2m": lambda ds: ds - 273.15,
+}
+
 
 class SEAS5Pipeline(Pipeline):
     def __init__(self, mode, is_update, start_year, end_year, log_level, **kwargs):
@@ -30,18 +40,35 @@ class SEAS5Pipeline(Pipeline):
         self.server = ECMWFService("mars")
         self.aws_bucket_name = os.getenv("AWS_BUCKET_NAME")
         self.bbox = kwargs["bbox"][mode]
+        self.variable = kwargs["variable"]
+        if self.variable["name"] not in UNIT_CONVERSIONS:
+            raise ValueError(
+                f"No unit conversion defined for variable '{self.variable['name']}'. "
+                f"Expected one of {list(UNIT_CONVERSIONS)}."
+            )
+
+    def _source(self, year):
+        """
+        Where the data for an issue year comes from: the monthly files from the
+        real-time delivery ("aws") from `realtime_start_year` onwards, if the
+        variable has one, and the MARS archive ("mars") otherwise.
+        """
+        realtime_start_year = self.variable["realtime_start_year"]
+        if realtime_start_year is not None and year >= realtime_start_year:
+            return "aws"
+        return "mars"
 
     def _generate_raw_filename(self, year, issued_month=None, fc_month=None):
-        if year >= 2024:
+        if self._source(year) == "aws":
             return f"T8L{issued_month:02}010000{fc_month:02}______1.grib"
         else:
-            return f"tprate_{year}.grib"
+            return f"{self.variable['raw_prefix']}_{year}.grib"
 
     def _generate_processed_filename(self, issued_date, leadtime):
-        return f"precip_em_i{issued_date}_lt{leadtime}.tif"
+        return f"{self.variable['processed_prefix']}_em_i{issued_date}_lt{leadtime}.tif"
 
     def query_api(self, year, issued_month=None, fc_month=None):
-        if year >= 2024:
+        if self._source(year) == "aws":
             filename = self._generate_raw_filename(year, issued_month, fc_month)
             aws_filename = filename.split(".")[0]  # File on AWS doesn't have `.grib`
             s3_path = f"s3://{self.aws_bucket_name}/ecmwf/{aws_filename}"
@@ -87,7 +114,7 @@ class SEAS5Pipeline(Pipeline):
                     "grid": "0.4/0.4",
                     "number": ensemble_members,
                     "origin": "ecmf",
-                    "param": "228.172",  # tprate
+                    "param": self.variable["mars_param"],
                     "stream": "msmm",  # multi-model seasonal forecast atmospheric monthly means
                     "system": "5",
                     "time": "00:00:00",
@@ -105,7 +132,7 @@ class SEAS5Pipeline(Pipeline):
         # 2024 data from AWS source will just have `number`, `latitude`, and `longitude` dimensions
         # The month and fc_month are in the filename. Whereas the archived data pre 2024
         # will also contain `forecastMonth` and `time` dimensions that need to be parsed.
-        if year >= 2024:
+        if self._source(year) == "aws":
             ds = xr.open_dataset(
                 raw_file_path,
                 engine="cfgrib",
@@ -122,17 +149,19 @@ class SEAS5Pipeline(Pipeline):
                 ),
             )
 
-        # Take the ensemble mean and convert from total precipitation rate (tprate)
-        # to total precipitation. See `tprate` description here:
-        # https://codes.ecmwf.int/grib/param-db/260048
+        # Take the ensemble mean and convert to the unit the COG is stored in
         ds_mean = ds.mean(dim="number")
-        ds_mean = ds_mean * 1000 * 3600 * 24
+        ds_mean = UNIT_CONVERSIONS[self.variable["name"]](ds_mean)
         ds_mean = ds_mean.rename(
-            {"tprate": "total precipitation", "latitude": "y", "longitude": "x"}
+            {
+                self.variable["grib_name"]: self.variable["band_name"],
+                "latitude": "y",
+                "longitude": "x",
+            }
         )
 
         # Data coming from the AWS S3 bucket is structured slightly differently
-        if year >= 2024:
+        if self._source(year) == "aws":
             # Picking up dates from file metadata and checking year
             date_issued = pd.Timestamp(ds_mean['time'].values)
 

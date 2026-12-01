@@ -16,3 +16,13 @@ metadata:
   source: ECMWF
   product: SEAS5 Seasonal Forecasts
   leadtime_units: months
+# What is retrieved and how it is named. One config file per variable.
+variable:
+  name: precip  # selects the unit conversion in the pipeline
+  mars_param: "228.172"  # tprate: mean total precipitation rate
+  grib_name: tprate  # variable name once the GRIB is opened
+  band_name: total precipitation
+  raw_prefix: tprate
+  processed_prefix: precip
+  # Issue years from this one onwards come from the real-time delivery instead of MARS
+  realtime_start_year: 2024

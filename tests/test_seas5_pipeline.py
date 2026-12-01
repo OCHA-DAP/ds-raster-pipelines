@@ -119,3 +119,68 @@ def test_process_mars_file_from_wrong_year_raises(precip_pipeline):
         with pytest.raises(ValueError, match="Year mismatch"):
             precip_pipeline.process_data("tprate_2020.grib", 2020)
     assert list(precip_pipeline.local_processed_dir.glob("*.tif")) == []
+
+
+@pytest.fixture
+def t2m_pipeline(tmp_path, monkeypatch):
+    return make_pipeline(tmp_path, monkeypatch, config_name="seas5_t2m")
+
+
+def test_precip_filenames_are_unchanged(precip_pipeline):
+    # Existing blobs and the downstream raster stats job depend on these names
+    assert precip_pipeline._generate_raw_filename(2020) == "tprate_2020.grib"
+    assert (
+        precip_pipeline._generate_raw_filename(2026, issued_month=11, fc_month=12)
+        == "T8L1101000012______1.grib"
+    )
+    assert (
+        precip_pipeline._generate_processed_filename("2020-06-01", 3)
+        == "precip_em_i2020-06-01_lt3.tif"
+    )
+
+
+def test_t2m_always_comes_from_mars(t2m_pipeline):
+    # There is no real-time delivery for temperature, so recent years must not
+    # be routed to the delivery bucket the way precipitation is
+    assert t2m_pipeline._source(2023) == "mars"
+    assert t2m_pipeline._source(2026) == "mars"
+    assert t2m_pipeline._generate_raw_filename(2026) == "t2m_2026.grib"
+    assert (
+        t2m_pipeline._generate_processed_filename("2026-01-01", 0)
+        == "t2m_em_i2026-01-01_lt0.tif"
+    )
+
+
+def test_precip_source_switches_to_delivery_in_2024(precip_pipeline):
+    assert precip_pipeline._source(2023) == "mars"
+    assert precip_pipeline._source(2024) == "aws"
+
+
+def test_t2m_is_converted_to_celsius_and_kept_apart_from_precip(t2m_pipeline):
+    # Members hold 273.15 K, 274.15 K and 275.15 K: ensemble mean 1 degC
+    ds = mars_dataset("t2m", 273.15, ["2020-01-01", "2020-02-01"], [1, 2])
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        t2m_pipeline.process_data("t2m_2020.grib", 2020)
+
+    written = sorted(p.name for p in t2m_pipeline.local_processed_dir.glob("*.tif"))
+    assert written == [
+        "t2m_em_i2020-01-01_lt0.tif",
+        "t2m_em_i2020-01-01_lt1.tif",
+        "t2m_em_i2020-02-01_lt0.tif",
+        "t2m_em_i2020-02-01_lt1.tif",
+    ]
+    da = rxr.open_rasterio(
+        t2m_pipeline.local_processed_dir / "t2m_em_i2020-02-01_lt1.tif"
+    )
+    assert da.attrs["units"] == "degC"
+    assert da.dtype == np.float32
+    np.testing.assert_allclose(da.values, 1.0, atol=1e-3)
+    # Must not land under the prefix that readers of the precipitation COGs list
+    assert not str(t2m_pipeline.processed_path).startswith("seas5/")
+    assert not str(t2m_pipeline.raw_path).startswith("seas5/")
+
+
+def test_unknown_variable_is_rejected(tmp_path, monkeypatch):
+    variable = dict(load_pipeline_config("seas5")["variable"], name="wind")
+    with pytest.raises(ValueError, match="No unit conversion defined"):
+        make_pipeline(tmp_path, monkeypatch, variable=variable)

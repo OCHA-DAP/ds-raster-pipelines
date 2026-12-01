@@ -296,5 +296,14 @@ def setup_seas5_pipeline(fc_month, issued_month, time, year):
             "local": [60, 29, 75, 38],
             "prod": [-180, -90, 180, 90],
         },
+        variable={
+            "name": "precip",
+            "mars_param": "228.172",
+            "grib_name": "tprate",
+            "band_name": "total precipitation",
+            "raw_prefix": "tprate",
+            "processed_prefix": "precip",
+            "realtime_start_year": 2024,
+        },
     )
     return ds, seas5_run_pipeline

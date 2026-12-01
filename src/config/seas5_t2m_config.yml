@@ -1,0 +1,30 @@
+container_name: raster
+# Kept outside the `seas5/` prefix: readers that stack every processed COG under
+# `seas5/` by date would otherwise mix temperature in with precipitation
+raw_path: seas5-t2m/monthly/raw
+processed_path: seas5-t2m/monthly/processed
+bbox:
+  dev: [60, 29, 75, 38]
+  prod: [-180, -90, 180, 90]
+  local: [60, 29, 75, 38]
+coverage:
+  start_date: 1981-01-01
+  end_date: Null
+  frequency: M
+metadata:
+  units: degC
+  averaging_period: monthly
+  grid_resolution: 0.4
+  source: ECMWF
+  product: SEAS5 Seasonal Forecasts
+  leadtime_units: months
+# What is retrieved and how it is named. One config file per variable.
+variable:
+  name: t2m  # selects the unit conversion in the pipeline
+  mars_param: "167.128"  # 2t: 2 metre temperature
+  grib_name: t2m  # variable name once the GRIB is opened
+  band_name: 2m temperature
+  raw_prefix: t2m
+  processed_prefix: t2m
+  # No real-time delivery for this variable: every issue year comes from MARS
+  realtime_start_year: Null
