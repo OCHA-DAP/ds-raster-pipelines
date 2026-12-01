@@ -58,12 +58,14 @@ resources:
       parameters:
         - name: mode
           default: ${var.mode}
-        # One MARS request per fully released year, each of which waits in the
-        # MARS queue. Run a few years at a time to stay inside the timeout.
+        # No default years: a run started without them fails at once instead of
+        # queuing MARS requests nobody asked for. One request is made per fully
+        # released year and each waits in the MARS queue, so run a few years at
+        # a time to stay inside the timeout.
         - name: start_year
-          default: "1981"
+          default: ""
         - name: end_year
-          default: "1985"
+          default: ""
 
       job_clusters:
         - job_cluster_key: main
@@ -74,9 +76,9 @@ resources:
             policy_id: "0017962FF5D1E3B9"
             apply_policy_default_values: true
             spark_version: "18.x-scala2.13"
-            # DS3_v2 (4 vCPU, 14 GB) is the default and what Run SEAS5 uses. A
-            # year of 51 global members is about 7 GB in memory; if a run is
-            # OOM-killed, move to Standard_E4ads_v5 and record the date here.
+            # DS3_v2 (4 vCPU, 14 GB) is the default and what Run SEAS5 uses. The
+            # pipeline averages one issue date at a time, about 0.6 GB for 51
+            # global members.
             node_type_id: "Standard_DS3_v2"
             data_security_mode: SINGLE_USER
 

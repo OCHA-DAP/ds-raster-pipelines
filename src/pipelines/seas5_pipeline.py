@@ -148,6 +148,18 @@ class SEAS5Pipeline(Pipeline):
         self.save_raw_data(filename)
         return filename
 
+    def _ensemble_mean(self, ds):
+        """Takes the ensemble mean and converts to the unit the COG is stored in."""
+        ds_mean = ds.mean(dim="number")
+        ds_mean = UNIT_CONVERSIONS[self.variable["name"]](ds_mean)
+        return ds_mean.rename(
+            {
+                self.variable["grib_name"]: self.variable["band_name"],
+                "latitude": "y",
+                "longitude": "x",
+            }
+        )
+
     def process_data(self, raw_filename, year):
         raw_file_path = self.local_raw_dir / raw_filename
 
@@ -171,19 +183,10 @@ class SEAS5Pipeline(Pipeline):
                 ),
             )
 
-        # Take the ensemble mean and convert to the unit the COG is stored in
-        ds_mean = ds.mean(dim="number")
-        ds_mean = UNIT_CONVERSIONS[self.variable["name"]](ds_mean)
-        ds_mean = ds_mean.rename(
-            {
-                self.variable["grib_name"]: self.variable["band_name"],
-                "latitude": "y",
-                "longitude": "x",
-            }
-        )
-
         # Data coming from the AWS S3 bucket is structured slightly differently
         if self._source(year) == "aws":
+            ds_mean = self._ensemble_mean(ds)
+
             # Picking up dates from file metadata and checking year
             date_issued = pd.Timestamp(ds_mean['time'].values)
 
@@ -205,18 +208,21 @@ class SEAS5Pipeline(Pipeline):
             # A request for a single issue date or forecast month comes back with
             # that coordinate as a scalar, so restore it as a dimension.
             for dim in ("time", "forecastMonth"):
-                if dim not in ds_mean.dims:
-                    ds_mean = ds_mean.expand_dims(dim)
+                if dim not in ds.dims:
+                    ds = ds.expand_dims(dim)
 
-            file_years = set(pd.DatetimeIndex(ds_mean.time.values).year)
+            file_years = set(pd.DatetimeIndex(ds.time.values).year)
             if file_years != {year}:
                 raise ValueError(f"Year mismatch: The years in the file {sorted(file_years)} and the requested year {year} do not match.") # noqa
 
-            issued_dates = ds_mean.time.values
-            forecast_months = ds_mean.forecastMonth.values
+            issued_dates = ds.time.values
+            forecast_months = ds.forecastMonth.values
             for issued_date in issued_dates:
                 issued_date_formatted = pd.to_datetime(issued_date).strftime("%Y-%m-%d")
-                ds_sel = ds_mean.sel({"time": issued_date})
+                # Average one issue date at a time. The file is read lazily, so this
+                # holds one issue's members in memory (about 0.6 GB for 51 global
+                # members) instead of the whole year (about 7 GB).
+                ds_sel = self._ensemble_mean(ds.sel({"time": issued_date}))
                 for month in forecast_months:
                     leadtime = month - 1
                     filename = self._generate_processed_filename(
