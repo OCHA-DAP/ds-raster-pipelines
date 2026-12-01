@@ -20,6 +20,8 @@ from ..utils.date_utils import (
 from ..utils.raster_utils import invert_lat_lon
 from .pipeline import Pipeline
 
+# The order is deliberate: the global merge keeps the first region's value wherever regions overlap,
+# so Africa wins over Asia-Australia and North America over South America
 REGIONS = ["africa", "asia-australia", "north-america", "south-america"]
 REGION_SUFFIX = {"africa": "AF", "asia-australia": "AA", "north-america": "NA", "south-america": "SA"}
 
@@ -516,6 +518,7 @@ class FloodScanPipeline(Pipeline):
                 if not merge_global:
                     self.logger.warning(f"Some data missing for date: {date}")
                     continue
+                # das_to_merge is in REGIONS order, which decides the overlaps (see REGIONS)
                 merged = merge_datasets([self._with_nan_nodata(da) for da in das_to_merge], nodata=np.nan)
                 self.save_processed_data(merged, self._generate_processed_filename(date=date.date()), folder="global")
                 self._cleanup_local()
@@ -554,6 +557,7 @@ class FloodScanPipeline(Pipeline):
                 self._cleanup_local()
                 return True
 
+            # das_to_merge is in REGIONS order, which decides the overlaps (see REGIONS)
             merged = merge_datasets([self._with_nan_nodata(da) for da in das_to_merge], nodata=np.nan)
             self.save_processed_data(merged, self._generate_processed_filename(date=yesterday.date()), folder="global")
             self._cleanup_local()
@@ -646,6 +650,7 @@ class FloodScanPipeline(Pipeline):
         if missing:
             self.logger.warning(f"Missing {', '.join(missing)} for {date.date()}, skipping global file")
             return
+        # REGIONS order decides the overlaps (see REGIONS)
         merged = merge_datasets(
             [self._with_nan_nodata(region_das[region]) for region in REGIONS], nodata=np.nan
         )
