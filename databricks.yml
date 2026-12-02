@@ -55,6 +55,14 @@ resources:
       # lead-times. The run log lists what was held back.
       max_concurrent_runs: 1
 
+      # Failures go to the team's pipeline-status Slack channel, the same
+      # destination the Run SEAS5 job alerts to. The job has no fixed owner: it
+      # is run by hand, so it runs as whoever deploys it, and the dsci group
+      # can manage it either way.
+      webhook_notifications:
+        on_failure:
+          - id: 395c611c-b698-48ce-a778-52a787a50db8
+
       parameters:
         - name: mode
           default: ${var.mode}
