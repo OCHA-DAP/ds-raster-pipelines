@@ -221,7 +221,8 @@ class SEAS5Pipeline(Pipeline):
                 issued_date_formatted = pd.to_datetime(issued_date).strftime("%Y-%m-%d")
                 # Average one issue date at a time. The file is read lazily, so this
                 # holds one issue's members in memory (about 0.6 GB for 51 global
-                # members) instead of the whole year (about 7 GB).
+                # members, an estimated 1.6 GB at peak while averaging) instead of
+                # the whole year (about 7 GB).
                 ds_sel = self._ensemble_mean(ds.sel({"time": issued_date}))
                 for month in forecast_months:
                     leadtime = month - 1

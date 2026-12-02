@@ -7,7 +7,7 @@ date: 2026-12-01
 
 ## Context and Problem Statement
 
-The SEAS5 pipeline only produces precipitation. Its history (1981-2023) came from the ECMWF MARS archive and its real-time issues come from a monthly ECMWF delivery that contains precipitation only. We want 2 metre temperature on the same 0.4 degree grid. Where should it come from, and where should it be stored?
+The SEAS5 pipeline only produces precipitation. Its history (1981-2023) came from the ECMWF MARS archive and its real-time issues come from a monthly ECMWF delivery that contains precipitation only. We want 2 metre temperature on the same 0.4 degree grid, for drought work: the team's drought-indicator analysis found growing-season temperature closely tied to harvest outcomes and flagged a test of seasonal temperature forecasts as worth doing. That use needs monthly mean temperature, so the monthly means of daily maximum and minimum temperature that MARS also holds are left out. Where should it come from, and where should it be stored?
 
 Two facts constrain the answer:
 
