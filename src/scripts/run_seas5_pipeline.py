@@ -3,6 +3,9 @@ import argparse
 from src.config.settings import load_pipeline_config
 from src.pipelines.seas5_pipeline import SEAS5Pipeline
 
+# Each variable has its own config file in src/config/
+VARIABLE_CONFIGS = {"precip": "seas5", "t2m": "seas5_t2m"}
+
 
 def parse_arguments(base_parser):
     parser = argparse.ArgumentParser(parents=[base_parser])
@@ -18,12 +21,18 @@ def parse_arguments(base_parser):
         help="Whether to check and backfill for any missing dates (only 2024 onwards)",
     )
     parser.add_argument("--update", action="store_true", help="Run in update mode")
+    parser.add_argument(
+        "--variable",
+        choices=list(VARIABLE_CONFIGS),
+        default="precip",
+        help="Variable to retrieve. t2m is only available from the MARS archive.",
+    )
     return parser.parse_args()
 
 
 def main(base_parser):
     args = parse_arguments(base_parser)
-    settings = load_pipeline_config("seas5")
+    settings = load_pipeline_config(VARIABLE_CONFIGS[args.variable])
     settings.update(
         {
             "mode": args.mode,
