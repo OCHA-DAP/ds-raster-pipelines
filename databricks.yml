@@ -93,6 +93,11 @@ resources:
             # on global files).
             node_type_id: "Standard_DS3_v2"
             data_security_mode: SINGLE_USER
+            # Driver and library-install logs, where Run SEAS5 also sends them.
+            # Without this a failed library install leaves nothing to read.
+            cluster_log_conf:
+              dbfs:
+                destination: dbfs:/cluster-logs
 
       tasks:
         - task_key: backfill_seas5_t2m
@@ -114,7 +119,7 @@ resources:
               # recent issues does not queue the completed years again
               - --use-cache
           # Same libraries as the Run SEAS5 job, plus the affine pin that
-          # run_pipeline.py asks job configs to carry.
+          # run_pipeline.py asks job configs to carry and a pin on rioxarray.
           libraries: &seas5_mars_libraries
             - pypi: {package: "xarray==2024.3.0"}
             - pypi: {package: "ecmwf-api-client==1.6.3"}
@@ -126,7 +131,11 @@ resources:
             - pypi: {package: "zarr==2.18.7"}
             - pypi: {package: "numcodecs==0.15.2"}
             - pypi: {package: "cfgrib"}
-            - pypi: {package: "rioxarray"}
+            # Pinned, as in requirements.txt and the IMERG and FloodScan jobs.
+            # Left floating, rioxarray pulls in the newest xarray, which since
+            # 2026.12.0 needs a pandas that cannot run on the numpy pinned below:
+            # Python then fails to start and the run dies before any code runs.
+            - pypi: {package: "rioxarray==0.16.0"}
             - pypi: {package: "s3fs"}
             - pypi: {package: "coloredlogs==15.0.1"}
             - pypi: {package: "PyYAML==6.0.2"}
