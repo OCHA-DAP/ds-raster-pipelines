@@ -126,6 +126,19 @@ def test_rewriting_an_issue_leaves_the_store_byte_identical(tmp_path):
     assert files(store) == before
 
 
+def test_rewriting_with_fewer_members_leaves_no_stale_members(tmp_path):
+    store = make_store(tmp_path)
+    members, mean = issue_data(7, 5)
+    store.write_issue("t2m", ATTRS, "2020-03-01", range(7), members, mean, Y, X)
+    fewer, fewer_mean = issue_data(7, 3, seed=1)
+    store.write_issue("t2m", ATTRS, "2020-03-01", range(7), fewer, fewer_mean, Y, X)
+
+    issue = read(store).sel(issued="2020-03-01")
+    np.testing.assert_array_equal(issue.t2m.values[:, :3], fewer)
+    assert np.isnan(issue.t2m.values[:, 3:]).all()
+    assert issue.t2m_n_members.values.tolist() == [3] * 7
+
+
 def test_failed_write_is_not_marked_as_written(tmp_path):
     store = make_store(tmp_path)
     members, mean = issue_data(7, 5)

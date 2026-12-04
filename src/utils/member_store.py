@@ -252,7 +252,14 @@ class MemberStore:
         group = self._prepare(self._open_store(), name, attrs, y, x)
         i = self.issued.get_loc(issued)
         lt = slice(first, last + 1)
-        group[name][i, lt, :n] = members
+        # Every member slot is written, the unused ones as NaN. Each chunk is then
+        # replaced whole, which needs no read of what it held before, and a rerun
+        # with fewer members cannot leave stale ones behind.
+        padded = np.full(
+            (len(leadtimes), self.n_members, len(y), len(x)), np.nan, dtype="float32"
+        )
+        padded[:, :n] = members
+        group[name][i, lt] = padded
         group[name + "_mean"][i, lt] = mean
         # Last: an issue is only marked written once its data is in the store
         group[name + "_n_members"][i, lt] = n
