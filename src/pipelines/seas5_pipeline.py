@@ -49,6 +49,14 @@ class SEAS5Pipeline(Pipeline):
                 f"Expected one of {list(UNIT_CONVERSIONS)}."
             )
         self.member_store = self._member_store(kwargs.get("member_store"))
+        # A config can switch the COGs off to fill the member store alone, for a
+        # variable whose COGs already exist and must not be rewritten
+        self.write_cogs = kwargs.get("write_cogs", True)
+        if not self.write_cogs and self.member_store is None:
+            raise ValueError(
+                "`write_cogs` is off and no `member_store` is configured, so this "
+                "run would retrieve data and write nothing."
+            )
 
     def _member_store(self, config):
         """
@@ -267,6 +275,8 @@ class SEAS5Pipeline(Pipeline):
                     # unit of the GRIB. A failure here stops the run: COGs without
                     # their members would look complete and not be.
                     self._write_members(ds_issue, ds_issue_mean, issued_date)
+                if not self.write_cogs:
+                    continue
                 ds_sel = self._to_cog(ds_issue_mean)
                 for month in forecast_months:
                     leadtime = month - 1
