@@ -1,7 +1,8 @@
 # Databricks Asset Bundle for ds-raster-pipelines.
 #
-# This bundle defines ONE job: the manual backfill of SEAS5 2 metre temperature
-# from the ECMWF MARS archive. The four scheduled jobs of this repo (Run ERA5,
+# This bundle defines TWO manual jobs, both fed from the ECMWF MARS archive: the
+# backfill of SEAS5 2 metre temperature, and the fill of the member store with
+# SEAS5 precipitation members. The four scheduled jobs of this repo (Run ERA5,
 # Run SEAS5, Run IMERG, Run FloodScan) are still configured in the workspace UI
 # and are NOT managed here; deploying this bundle does not touch them.
 #
@@ -79,7 +80,7 @@ resources:
 
       job_clusters:
         - job_cluster_key: main
-          new_cluster:
+          new_cluster: &single_node_cluster
             # Job Compute (single node) policy: one VM, with the blob and ECMWF
             # credentials injected as environment variables. Do not add
             # num_workers or secrets in spark_env_vars.
@@ -114,7 +115,7 @@ resources:
               - --use-cache
           # Same libraries as the Run SEAS5 job, plus the affine pin that
           # run_pipeline.py asks job configs to carry.
-          libraries:
+          libraries: &seas5_mars_libraries
             - pypi: {package: "xarray==2024.3.0"}
             - pypi: {package: "ecmwf-api-client==1.6.3"}
             - pypi: {package: "python-dotenv"}
@@ -134,6 +135,75 @@ resources:
             - pypi: {package: "affine==2.4.0"}
           timeout_seconds: 43200   # 12 h: fail loudly rather than wait on a stuck MARS request
           max_retries: 0           # a retry would re-queue every MARS request
+
+    seas5_precip_members_backfill:
+      name: SEAS5 Precipitation Members MARS Backfill
+      description: >-
+        Fill the SEAS5 member store (raster/seas5-members/monthly/seas5_members.zarr)
+        with every precipitation ensemble member from the [ECMWF MARS archive](https://www.ecmwf.int/en/forecasts/access-forecasts/access-archive-datasets).
+        Writes no COGs: the precipitation COGs come from the Run SEAS5 job.
+
+      tags:
+        databricks: job
+        type: dataset-ingest
+        kb: raster-pipelines
+        output_blob: raster/seas5-members/monthly/seas5_members.zarr
+
+      permissions:
+        - group_name: dsci
+          level: CAN_MANAGE
+
+      git_source:
+        git_provider: gitHub
+        git_url: https://github.com/OCHA-DAP/ds-raster-pipelines.git
+        git_branch: ${var.git_branch}
+
+      # Run by hand, like the temperature backfill, and rerun for recent years
+      # as MARS releases their forecast months. It writes to the same store as
+      # the temperature backfill but to its own arrays, so the two can run at
+      # the same time once both variables exist in the store. Do not start both
+      # for the first time together: each adds its variable to the store.
+      max_concurrent_runs: 1
+
+      webhook_notifications:
+        on_failure:
+          - id: 395c611c-b698-48ce-a778-52a787a50db8
+
+      parameters:
+        - name: mode
+          default: ${var.mode}
+        # No default years, as for the temperature backfill. 1981 to 2023 are
+        # read from the yearly GRIBs already in blob and need no MARS request;
+        # later years are requested from MARS.
+        - name: start_year
+          default: ""
+        - name: end_year
+          default: ""
+
+      job_clusters:
+        - job_cluster_key: main
+          new_cluster: *single_node_cluster
+
+      tasks:
+        - task_key: backfill_seas5_precip_members
+          job_cluster_key: main
+          spark_python_task:
+            python_file: run_pipeline.py
+            source: GIT
+            parameters:
+              - seas5
+              - --variable
+              - precip-members
+              - --mode
+              - "{{job.parameters.mode}}"
+              - --start-year
+              - "{{job.parameters.start_year}}"
+              - --end-year
+              - "{{job.parameters.end_year}}"
+              - --use-cache
+          libraries: *seas5_mars_libraries
+          timeout_seconds: 43200
+          max_retries: 0
 
 targets:
   dev:

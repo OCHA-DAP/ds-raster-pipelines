@@ -1,0 +1,47 @@
+# Fills the member store (docs/decisions/0002) with precipitation members.
+# It writes no COGs: the precipitation COGs are produced by `seas5_config.yml`
+# and the scheduled job, and this config must never rewrite them.
+container_name: raster
+# Same raw path as `seas5_config.yml`, so the yearly MARS GRIBs already in blob
+# (1981 to 2023) are reused with --use-cache instead of being requested again
+raw_path: seas5/monthly/raw
+# Required by the pipeline, but nothing is written here while `write_cogs` is off
+processed_path: seas5/monthly/processed
+write_cogs: false
+bbox:
+  dev: [60, 29, 75, 38]
+  prod: [-180, -90, 180, 90]
+  local: [60, 29, 75, 38]
+coverage:
+  start_date: 1981-01-01
+  end_date: Null
+  frequency: M
+metadata:
+  units: mm/day
+  averaging_period: monthly
+  grid_resolution: 0.4
+  source: ECMWF
+  product: SEAS5 Seasonal Forecasts
+  leadtime_units: months
+variable:
+  name: precip
+  mars_param: "228.172"  # tprate: mean total precipitation rate
+  grib_name: tprate
+  band_name: total precipitation
+  raw_prefix: tprate
+  processed_prefix: precip
+  # Every issue year comes from MARS here, including the years whose COGs come
+  # from the real-time delivery. MARS holds the members of an issue once its
+  # forecast months have ended, so recent issues fill in over later reruns.
+  realtime_start_year: Null
+  # Members are kept in the unit of the GRIB, not the unit of the COG
+  member_attrs:
+    units: m s-1
+    long_name: Mean total precipitation rate, monthly mean
+    grib_param: "228.172"
+# The same store as temperature: one store, one set of arrays per variable
+member_store:
+  path: seas5-members/monthly/seas5_members.zarr
+  issued_start: 1981-01-01
+  issued_end: 2035-12-01
+  n_members: 51

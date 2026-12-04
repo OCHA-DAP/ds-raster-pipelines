@@ -359,3 +359,68 @@ def test_member_store_on_a_variable_with_real_time_delivery_is_rejected(
     member_store = load_pipeline_config("seas5_t2m")["member_store"]
     with pytest.raises(ValueError, match="only written from MARS files"):
         make_pipeline(tmp_path, monkeypatch, member_store=member_store)
+
+
+@pytest.fixture
+def precip_members_pipeline(tmp_path, monkeypatch):
+    # Its own directory, so it can run next to the other pipelines in one test
+    base = tmp_path / "precip_members"
+    base.mkdir()
+    return make_pipeline(base, monkeypatch, config_name="seas5_precip_members")
+
+
+def test_precip_members_fill_the_store_and_write_no_cogs(
+    precip_members_pipeline, precip_pipeline
+):
+    ds = mars_dataset("tprate", ONE_MM_PER_DAY, ["2020-01-01", "2020-02-01"], [1, 2])
+    ds["tprate"] = ds.tprate * (
+        1 + np.arange(ds.tprate.size, dtype="float32").reshape(ds.tprate.shape)
+    )
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        precip_members_pipeline.process_data("tprate_2020.grib", 2020)
+        precip_pipeline.process_data("tprate_2020.grib", 2020)
+
+    # The prod precipitation COGs already exist and must not be rewritten
+    assert list(precip_members_pipeline.local_processed_dir.glob("*.tif")) == []
+
+    store = read_member_store(precip_members_pipeline)
+    assert store.tprate.attrs["units"] == "m s-1"
+    for issued in ["2020-01-01", "2020-02-01"]:
+        got = store.sel(issued=issued)
+        expected = ds.tprate.sel(time=issued).transpose(
+            "forecastMonth", "number", "latitude", "longitude"
+        )
+        np.testing.assert_array_equal(got.tprate.values[:2, :3], expected.values)
+        assert got.tprate_n_members.values.tolist() == [3, 3, 0, 0, 0, 0, 0]
+        # The stored mean, converted as the precipitation pipeline converts it,
+        # is the COG that pipeline writes from the same file
+        for leadtime in [0, 1]:
+            cog = rxr.open_rasterio(
+                precip_pipeline.local_processed_dir
+                / f"precip_em_i{issued}_lt{leadtime}.tif"
+            )
+            stored_mean = got.tprate_mean.sel(leadtime=leadtime).values
+            np.testing.assert_array_equal(
+                cog.values[0], stored_mean * 1000 * 3600 * 24
+            )
+
+
+def test_precip_members_share_raw_files_and_store_but_take_every_year_from_mars(
+    precip_members_pipeline, precip_pipeline
+):
+    # Same raw path and file names: the yearly GRIBs already in blob are reused
+    assert precip_members_pipeline.raw_path == precip_pipeline.raw_path
+    assert precip_members_pipeline._generate_raw_filename(
+        2000
+    ) == precip_pipeline._generate_raw_filename(2000)
+    # Delivery years too come from MARS, as delivery files are not kept
+    assert precip_members_pipeline._source(2025) == "mars"
+    assert precip_members_pipeline._generate_raw_filename(2025) == "tprate_2025.grib"
+    # One store for both variables
+    t2m_store = load_pipeline_config("seas5_t2m")["member_store"]
+    assert precip_members_pipeline.member_store.path == t2m_store["path"]
+
+
+def test_cogs_switched_off_without_a_member_store_is_rejected(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="would retrieve data and write nothing"):
+        make_pipeline(tmp_path, monkeypatch, write_cogs=False)
