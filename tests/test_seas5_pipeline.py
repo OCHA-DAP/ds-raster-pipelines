@@ -37,6 +37,8 @@ def make_pipeline(tmp_path, monkeypatch, config_name="seas5", **overrides):
     pipeline.local_processed_dir = tmp_path / "processed"
     pipeline.local_raw_dir.mkdir()
     pipeline.local_processed_dir.mkdir()
+    if pipeline.member_store is not None:
+        pipeline.member_store.local_root = tmp_path / "members.zarr"
     return pipeline
 
 
@@ -279,3 +281,81 @@ def test_single_issue_mars_request_without_forecast_months_raises(precip_pipelin
     # e.g. a precipitation --backfill that finds a gap before the delivery started
     with pytest.raises(ValueError, match="needs the list of forecast months"):
         precip_pipeline._generate_raw_filename(2020, issued_month=3, fc_month=4)
+
+
+def read_member_store(pipeline):
+    return xr.open_dataset(
+        pipeline.member_store.local_root, engine="zarr", chunks=None
+    )
+
+
+def test_t2m_members_are_stored_and_their_mean_matches_the_cogs(t2m_pipeline):
+    ds = mars_dataset("t2m", 273.15, ["2020-01-01", "2020-02-01"], [1, 2])
+    # Give every cell its own value so that a mix-up of cells or members shows
+    ds["t2m"] = ds.t2m + np.arange(ds.t2m.size, dtype="float32").reshape(ds.t2m.shape)
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        t2m_pipeline.process_data("t2m_2020.grib", 2020)
+
+    store = read_member_store(t2m_pipeline)
+    for issued in ["2020-01-01", "2020-02-01"]:
+        got = store.sel(issued=issued)
+        # Members are kept exactly as retrieved, in Kelvin, member i in slot i
+        expected = ds.t2m.sel(time=issued).transpose(
+            "forecastMonth", "number", "latitude", "longitude"
+        )
+        np.testing.assert_array_equal(got.t2m.values[:2, :3], expected.values)
+        assert np.isnan(got.t2m.values[:2, 3:]).all()
+        assert got.t2m_n_members.values.tolist() == [3, 3, 0, 0, 0, 0, 0]
+        # The condition for ever deleting a GRIB: the stored mean, converted the
+        # way the pipeline converts it, is the COG value for value
+        for leadtime in [0, 1]:
+            cog = rxr.open_rasterio(
+                t2m_pipeline.local_processed_dir
+                / f"t2m_em_i{issued}_lt{leadtime}.tif"
+            )
+            stored_mean = got.t2m_mean.sel(leadtime=leadtime).values
+            np.testing.assert_array_equal(cog.values[0], stored_mean - 273.15)
+            # A COG rebuilds its coordinates from a transform, hence the tolerance
+            np.testing.assert_allclose(cog.y.values, store.y.values, atol=1e-9)
+            np.testing.assert_allclose(cog.x.values, store.x.values, atol=1e-9)
+    assert store.t2m.attrs["units"] == "K"
+    # Not under the prefixes that readers of the COGs list
+    assert not t2m_pipeline.member_store.path.startswith(("seas5/", "seas5-t2m/"))
+
+
+def test_precip_has_no_member_store(precip_pipeline):
+    # The scheduled precipitation job must be untouched and not need zarr
+    assert precip_pipeline.member_store is None
+    ds = mars_dataset("tprate", ONE_MM_PER_DAY, ["2020-01-01"], [1, 2])
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        precip_pipeline.process_data("tprate_2020.grib", 2020)
+    assert len(list(precip_pipeline.local_processed_dir.glob("*.tif"))) == 2
+
+
+def test_member_store_failure_stops_the_run_before_the_issue_gets_cogs(t2m_pipeline):
+    ds = mars_dataset("t2m", 273.15, ["2020-01-01", "2020-02-01"], [1, 2])
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        with patch.object(
+            t2m_pipeline.member_store, "write_issue", side_effect=OSError("blob down")
+        ):
+            with pytest.raises(OSError, match="blob down"):
+                t2m_pipeline.process_data("t2m_2020.grib", 2020)
+    assert list(t2m_pipeline.local_processed_dir.glob("*.tif")) == []
+
+
+def test_members_out_of_order_are_refused(t2m_pipeline):
+    ds = mars_dataset("t2m", 273.15, ["2020-01-01"], [1, 2])
+    ds = ds.assign_coords(number=[0, 2, 3])
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        with pytest.raises(ValueError, match="expected 0 to 2 in order"):
+            t2m_pipeline.process_data("t2m_2020.grib", 2020)
+    assert not t2m_pipeline.member_store.local_root.exists()
+
+
+def test_member_store_on_a_variable_with_real_time_delivery_is_rejected(
+    tmp_path, monkeypatch
+):
+    # Delivery files are not written to the store, so it would silently go stale
+    member_store = load_pipeline_config("seas5_t2m")["member_store"]
+    with pytest.raises(ValueError, match="only written from MARS files"):
+        make_pipeline(tmp_path, monkeypatch, member_store=member_store)
