@@ -48,6 +48,36 @@ class SEAS5Pipeline(Pipeline):
                 f"No unit conversion defined for variable '{self.variable['name']}'. "
                 f"Expected one of {list(UNIT_CONVERSIONS)}."
             )
+        self.member_store = self._member_store(kwargs.get("member_store"))
+
+    def _member_store(self, config):
+        """
+        The Zarr store that keeps every ensemble member, for a variable whose
+        config has a `member_store` block. None for a variable without one.
+        """
+        if config is None:
+            return None
+        if self.variable["realtime_start_year"] is not None:
+            raise ValueError(
+                f"'{self.variable['name']}' has a member store configured, but "
+                "members are only written from MARS files, and this variable also "
+                "comes from the real-time delivery. Remove `member_store` from its "
+                "config."
+            )
+        # Imported here so that a variable without a member store, and the job
+        # that runs it, does not need zarr installed
+        from ..utils.member_store import MemberStore
+
+        return MemberStore(
+            mode=self.mode,
+            container_name=self.container_name,
+            path=config["path"],
+            local_base_dir=self.base_dir,
+            issued_start=config["issued_start"],
+            issued_end=config["issued_end"],
+            n_members=config["n_members"],
+            n_leadtimes=MAX_FORECAST_MONTHS,
+        )
 
     def _source(self, year):
         """
@@ -150,7 +180,10 @@ class SEAS5Pipeline(Pipeline):
 
     def _ensemble_mean(self, ds):
         """Takes the ensemble mean and converts to the unit the COG is stored in."""
-        ds_mean = ds.mean(dim="number")
+        return self._to_cog(ds.mean(dim="number"))
+
+    def _to_cog(self, ds_mean):
+        """Converts an ensemble mean to the unit and names the COG is stored in."""
         ds_mean = UNIT_CONVERSIONS[self.variable["name"]](ds_mean)
         return ds_mean.rename(
             {
@@ -223,7 +256,18 @@ class SEAS5Pipeline(Pipeline):
                 # holds one issue's members in memory (about 0.6 GB for 51 global
                 # members, an estimated 1.6 GB at peak while averaging) instead of
                 # the whole year (about 7 GB).
-                ds_sel = self._ensemble_mean(ds.sel({"time": issued_date}))
+                ds_issue = ds.sel({"time": issued_date})
+                if self.member_store is not None:
+                    # The members are written too, so decode the issue once here
+                    # for both (measured peak 2.3 GB for 51 global members)
+                    ds_issue = ds_issue.load()
+                ds_issue_mean = ds_issue.mean(dim="number")
+                if self.member_store is not None:
+                    # The store gets the same mean the COGs are made from, in the
+                    # unit of the GRIB. A failure here stops the run: COGs without
+                    # their members would look complete and not be.
+                    self._write_members(ds_issue, ds_issue_mean, issued_date)
+                ds_sel = self._to_cog(ds_issue_mean)
                 for month in forecast_months:
                     leadtime = month - 1
                     filename = self._generate_processed_filename(
@@ -248,6 +292,32 @@ class SEAS5Pipeline(Pipeline):
                     self.metadata["leadtime"] = leadtime
                     ds_sel_month = raster_utils.round_lat_lon(ds_sel_month, "y", "x")
                     self.save_processed_data(ds_sel_month, filename)
+
+    def _write_members(self, ds_issue, ds_issue_mean, issued_date):
+        """Writes one issue's members and their mean to the member store."""
+        name = self.variable["grib_name"]
+        members = ds_issue[name].transpose(
+            "forecastMonth", "number", "latitude", "longitude"
+        )
+        mean = ds_issue_mean[name].transpose("forecastMonth", "latitude", "longitude")
+        numbers = members.number.values.tolist()
+        if numbers != list(range(len(numbers))):
+            raise ValueError(
+                f"Issue {pd.Timestamp(issued_date).date()} has ensemble members "
+                f"{numbers}, expected 0 to {len(numbers) - 1} in order. The store "
+                "places member i in slot i, so a gap would mislabel members."
+            )
+        self.member_store.write_issue(
+            name=name,
+            attrs=self.variable["member_attrs"],
+            issued=issued_date,
+            leadtimes=members.forecastMonth.values - 1,
+            members=members.values,
+            mean=mean.values,
+            # Rounded as the COG coordinates are, so both describe one grid
+            y=np.round(members.latitude.values, 4),
+            x=np.round(members.longitude.values, 4),
+        )
 
     def process_after_2024(self, ds_mean, date_issued, date_valid):
         self.metadata["month_issued"] = date_issued.month

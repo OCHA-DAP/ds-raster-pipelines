@@ -30,7 +30,9 @@ resources:
     seas5_t2m_mars_backfill:
       name: SEAS5 2m Temperature MARS Backfill
       description: >-
-        Backfill SEAS5 2m temperature COGs from the [ECMWF MARS archive](https://www.ecmwf.int/en/forecasts/access-forecasts/access-archive-datasets).
+        Backfill SEAS5 2m temperature from the [ECMWF MARS archive](https://www.ecmwf.int/en/forecasts/access-forecasts/access-archive-datasets):
+        ensemble-mean COGs, and every ensemble member in a Zarr store
+        (raster/seas5-members/monthly/seas5_members.zarr).
 
       # Discovery tags read by the team pipeline registry. Hazard-agnostic, so
       # no hazard key.
@@ -85,9 +87,9 @@ resources:
             apply_policy_default_values: true
             spark_version: "18.x-scala2.13"
             # DS3_v2 (4 vCPU, 14 GB) is the default and what Run SEAS5 uses. The
-            # pipeline averages one issue date at a time: about 0.6 GB for 51
-            # global members, an estimated 1.6 GB at peak (extrapolated from a
-            # small-area file, not yet measured at full size).
+            # pipeline holds one issue date at a time: about 0.6 GB for 51
+            # global members, 2.3 GB at peak while the GRIB is decoded (measured
+            # on global files).
             node_type_id: "Standard_DS3_v2"
             data_security_mode: SINGLE_USER
             # Driver and library-install logs, where Run SEAS5 also sends them.
@@ -123,6 +125,10 @@ resources:
             - pypi: {package: "python-dotenv"}
             - pypi: {package: "azure-storage-blob==12.20.0"}
             - pypi: {package: "adlfs"}
+            # The member store. zarr is held below 3: xarray 2024.3.0 does not
+            # support Zarr v3, and numcodecs is the release tested with it.
+            - pypi: {package: "zarr==2.18.7"}
+            - pypi: {package: "numcodecs==0.15.2"}
             - pypi: {package: "cfgrib"}
             # Pinned, as in requirements.txt and the IMERG and FloodScan jobs.
             # Left floating, rioxarray pulls in the newest xarray, which since

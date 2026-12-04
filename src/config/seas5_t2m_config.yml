@@ -28,3 +28,19 @@ variable:
   processed_prefix: t2m
   # No real-time delivery for this variable: every issue year comes from MARS
   realtime_start_year: Null
+  # Attributes of this variable in the member store. Members are kept in the
+  # unit of the GRIB, not the unit of the COG.
+  member_attrs:
+    units: K
+    long_name: 2 metre temperature, monthly mean
+    grib_param: "167.128"
+# Zarr store that keeps every ensemble member alongside the ensemble-mean COGs.
+# See docs/decisions/0002. Kept outside `seas5/` and `seas5-t2m/` so that readers
+# listing those prefixes do not see its chunk objects.
+member_store:
+  path: seas5-members/monthly/seas5_members.zarr
+  # The store is laid out for every monthly issue in this range. Issues not yet
+  # written cost no storage; one outside the range fails the run.
+  issued_start: 1981-01-01
+  issued_end: 2035-12-01
+  n_members: 51
