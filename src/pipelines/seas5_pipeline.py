@@ -1,5 +1,5 @@
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 
 import fsspec
 import numpy as np
@@ -9,6 +9,18 @@ from ecmwfapi import ECMWFService
 
 from ..utils import leadtime_utils, raster_utils
 from .pipeline import Pipeline
+
+MAX_FORECAST_MONTHS = 7
+
+# Converts the ensemble mean from the unit in the GRIB to the unit in the COG,
+# keyed by the `variable.name` in the pipeline config
+UNIT_CONVERSIONS = {
+    # Total precipitation rate (m/s) to mm/day. See `tprate` description here:
+    # https://codes.ecmwf.int/grib/param-db/260048
+    "precip": lambda ds: ds * 1000 * 3600 * 24,
+    # 2 metre temperature, Kelvin to degrees Celsius
+    "t2m": lambda ds: ds - 273.15,
+}
 
 
 class SEAS5Pipeline(Pipeline):
@@ -30,18 +42,50 @@ class SEAS5Pipeline(Pipeline):
         self.server = ECMWFService("mars")
         self.aws_bucket_name = os.getenv("AWS_BUCKET_NAME")
         self.bbox = kwargs["bbox"][mode]
+        self.variable = kwargs["variable"]
+        if self.variable["name"] not in UNIT_CONVERSIONS:
+            raise ValueError(
+                f"No unit conversion defined for variable '{self.variable['name']}'. "
+                f"Expected one of {list(UNIT_CONVERSIONS)}."
+            )
 
-    def _generate_raw_filename(self, year, issued_month=None, fc_month=None):
-        if year >= 2024:
+    def _source(self, year):
+        """
+        Where the data for an issue year comes from: the monthly files from the
+        real-time delivery ("aws") from `realtime_start_year` onwards, if the
+        variable has one, and the MARS archive ("mars") otherwise.
+        """
+        realtime_start_year = self.variable["realtime_start_year"]
+        if realtime_start_year is not None and year >= realtime_start_year:
+            return "aws"
+        return "mars"
+
+    def _generate_raw_filename(
+        self, year, issued_month=None, fc_month=None, fc_months=None
+    ):
+        if self._source(year) == "aws":
             return f"T8L{issued_month:02}010000{fc_month:02}______1.grib"
+        elif issued_month is None:
+            return f"{self.variable['raw_prefix']}_{year}.grib"
+        elif not fc_months:
+            raise ValueError(
+                f"A MARS request for a single issue month ({year}-{issued_month:02}) "
+                "needs the list of forecast months to retrieve (fc_months)."
+            )
         else:
-            return f"tprate_{year}.grib"
+            # A MARS request for one issue date and only some of its forecast months.
+            # The forecast months are in the name so that a cached file is never
+            # mistaken for a later, more complete request.
+            return (
+                f"{self.variable['raw_prefix']}_{year}-{issued_month:02}"
+                f"_fc{fc_months[0]}-{fc_months[-1]}.grib"
+            )
 
     def _generate_processed_filename(self, issued_date, leadtime):
-        return f"precip_em_i{issued_date}_lt{leadtime}.tif"
+        return f"{self.variable['processed_prefix']}_em_i{issued_date}_lt{leadtime}.tif"
 
-    def query_api(self, year, issued_month=None, fc_month=None):
-        if year >= 2024:
+    def query_api(self, year, issued_month=None, fc_month=None, fc_months=None):
+        if self._source(year) == "aws":
             filename = self._generate_raw_filename(year, issued_month, fc_month)
             aws_filename = filename.split(".")[0]  # File on AWS doesn't have `.grib`
             s3_path = f"s3://{self.aws_bucket_name}/ecmwf/{aws_filename}"
@@ -50,7 +94,9 @@ class SEAS5Pipeline(Pipeline):
                 with open(self.local_raw_dir / filename, "wb") as temp_file:
                     temp_file.write(f.read())
         else:
-            filename = self._generate_raw_filename(year)
+            filename = self._generate_raw_filename(
+                year, issued_month=issued_month, fc_months=fc_months
+            )
             bbox_str = "/".join(
                 [
                     str(round(coord, 1))
@@ -62,8 +108,9 @@ class SEAS5Pipeline(Pipeline):
                     ]
                 ]
             )
-            start_date = pd.to_datetime(f"{year}-01-01")
-            end_date = pd.to_datetime(f"{year}-12-01")
+            # All issue dates in the year, unless a single issue month is requested
+            start_date = pd.to_datetime(f"{year}-{issued_month or 1:02}-01")
+            end_date = pd.to_datetime(f"{year}-{issued_month or 12:02}-01")
             date_range = pd.date_range(start=start_date, end=end_date, freq="MS")
             dates_use = "/".join([date.strftime("%Y-%m-%d") for date in date_range])
 
@@ -80,14 +127,16 @@ class SEAS5Pipeline(Pipeline):
                     "class": "od",  # operational archive
                     "date": dates_use,
                     "expver": "0001",  # model version
-                    "fcmonth": "1/2/3/4/5/6/7",  # forecast months
+                    "fcmonth": "/".join(
+                        str(m) for m in fc_months or range(1, MAX_FORECAST_MONTHS + 1)
+                    ),  # forecast months
                     "levtype": "sfc",  # surface horizontal level
                     "method": "1",
                     "area": bbox_str,
                     "grid": "0.4/0.4",
                     "number": ensemble_members,
                     "origin": "ecmf",
-                    "param": "228.172",  # tprate
+                    "param": self.variable["mars_param"],
                     "stream": "msmm",  # multi-model seasonal forecast atmospheric monthly means
                     "system": "5",
                     "time": "00:00:00",
@@ -99,13 +148,25 @@ class SEAS5Pipeline(Pipeline):
         self.save_raw_data(filename)
         return filename
 
+    def _ensemble_mean(self, ds):
+        """Takes the ensemble mean and converts to the unit the COG is stored in."""
+        ds_mean = ds.mean(dim="number")
+        ds_mean = UNIT_CONVERSIONS[self.variable["name"]](ds_mean)
+        return ds_mean.rename(
+            {
+                self.variable["grib_name"]: self.variable["band_name"],
+                "latitude": "y",
+                "longitude": "x",
+            }
+        )
+
     def process_data(self, raw_filename, year):
         raw_file_path = self.local_raw_dir / raw_filename
 
         # 2024 data from AWS source will just have `number`, `latitude`, and `longitude` dimensions
         # The month and fc_month are in the filename. Whereas the archived data pre 2024
         # will also contain `forecastMonth` and `time` dimensions that need to be parsed.
-        if year >= 2024:
+        if self._source(year) == "aws":
             ds = xr.open_dataset(
                 raw_file_path,
                 engine="cfgrib",
@@ -122,26 +183,19 @@ class SEAS5Pipeline(Pipeline):
                 ),
             )
 
-        # Take the ensemble mean and convert from total precipitation rate (tprate)
-        # to total precipitation. See `tprate` description here:
-        # https://codes.ecmwf.int/grib/param-db/260048
-        ds_mean = ds.mean(dim="number")
-        ds_mean = ds_mean * 1000 * 3600 * 24
-        ds_mean = ds_mean.rename(
-            {"tprate": "total precipitation", "latitude": "y", "longitude": "x"}
-        )
-
-        # Picking up dates from file metadata and checking year
-        date_issued = pd.Timestamp(ds_mean['time'].values)
-
-        # For more context: https://knowledge.base.unocha.org/wiki/spaces/DSCI/pages/4606656519/Help+How+do+I+interpret+the+valid_date+attribute # noqa
-        date_valid = pd.Timestamp(ds_mean['valid_time'].values) - pd.DateOffset(months=1)
-
-        if date_issued.year != year:
-            raise ValueError(f"Year mismatch: The year in the file {date_issued.year} and the current year {year} do not match.") # noqa
-
         # Data coming from the AWS S3 bucket is structured slightly differently
-        if year >= 2024:
+        if self._source(year) == "aws":
+            ds_mean = self._ensemble_mean(ds)
+
+            # Picking up dates from file metadata and checking year
+            date_issued = pd.Timestamp(ds_mean['time'].values)
+
+            # For more context: https://knowledge.base.unocha.org/wiki/spaces/DSCI/pages/4606656519/Help+How+do+I+interpret+the+valid_date+attribute # noqa
+            date_valid = pd.Timestamp(ds_mean['valid_time'].values) - pd.DateOffset(months=1)
+
+            if date_issued.year != year:
+                raise ValueError(f"Year mismatch: The year in the file {date_issued.year} and the current year {year} do not match.") # noqa
+
             ds_mean, filename = self.process_after_2024(
                 ds_mean, date_issued, date_valid
             )
@@ -149,11 +203,27 @@ class SEAS5Pipeline(Pipeline):
 
         # This data will be coming from the MARS API
         else:
-            issued_dates = ds_mean.time.values
-            forecast_months = ds_mean.forecastMonth.values
+            # A MARS file holds several issue dates and forecast months, so `time`
+            # and `forecastMonth` are dimensions here (and there is no `valid_time`).
+            # A request for a single issue date or forecast month comes back with
+            # that coordinate as a scalar, so restore it as a dimension.
+            for dim in ("time", "forecastMonth"):
+                if dim not in ds.dims:
+                    ds = ds.expand_dims(dim)
+
+            file_years = set(pd.DatetimeIndex(ds.time.values).year)
+            if file_years != {year}:
+                raise ValueError(f"Year mismatch: The years in the file {sorted(file_years)} and the requested year {year} do not match.") # noqa
+
+            issued_dates = ds.time.values
+            forecast_months = ds.forecastMonth.values
             for issued_date in issued_dates:
                 issued_date_formatted = pd.to_datetime(issued_date).strftime("%Y-%m-%d")
-                ds_sel = ds_mean.sel({"time": issued_date})
+                # Average one issue date at a time. The file is read lazily, so this
+                # holds one issue's members in memory (about 0.6 GB for 51 global
+                # members, an estimated 1.6 GB at peak while averaging) instead of
+                # the whole year (about 7 GB).
+                ds_sel = self._ensemble_mean(ds.sel({"time": issued_date}))
                 for month in forecast_months:
                     leadtime = month - 1
                     filename = self._generate_processed_filename(
@@ -201,6 +271,68 @@ class SEAS5Pipeline(Pipeline):
         )
         return ds_mean, filename
 
+    def _now(self):
+        return datetime.now(timezone.utc)
+
+    def run_mars_archive(self):
+        """
+        Retrieves every issue from `start_year` to `end_year` from the MARS archive.
+
+        MARS only releases a forecast month once the month it covers has ended
+        (see `leadtime_utils.retrievable_forecast_months`), so recent issues are
+        incomplete. A year where everything is released is retrieved in one
+        request. Otherwise each issue is requested separately with only its
+        released forecast months, and the ones held back are reported. Rerun
+        later to pick those up.
+        """
+        if self.is_update or self.backfill:
+            raise ValueError(
+                f"'{self.variable['name']}' is only retrieved from the MARS archive, "
+                "which does not hold the latest forecast, so --update and --backfill "
+                "are not supported. Use --start-year and --end-year."
+            )
+        if self.start_year is None or self.end_year is None:
+            raise ValueError("--start-year and --end-year are both required.")
+
+        now = self._now()
+        all_fc_months = list(range(1, MAX_FORECAST_MONTHS + 1))
+        withheld = []
+        self.logger.info(
+            f"Retrieving SEAS5 {self.variable['name']} from MARS "
+            f"from {self.start_year} to {self.end_year}..."
+        )
+        for year in range(self.start_year, self.end_year + 1):
+            released = {
+                month: leadtime_utils.retrievable_forecast_months(
+                    year, month, now, MAX_FORECAST_MONTHS
+                )
+                for month in range(1, 13)
+            }
+            if all(fc_months == all_fc_months for fc_months in released.values()):
+                raw_filename = self.get_raw_data(year=year)
+                self.process_data(raw_filename, year)
+                continue
+
+            for month, fc_months in released.items():
+                withheld += [
+                    f"i{year}-{month:02}_lt{fc_month - 1}"
+                    for fc_month in all_fc_months
+                    if fc_month not in fc_months
+                ]
+                if not fc_months:
+                    continue
+                raw_filename = self.get_raw_data(
+                    year=year, issued_month=month, fc_months=fc_months
+                )
+                self.process_data(raw_filename, year)
+
+        if withheld:
+            self.logger.info(
+                f"{len(withheld)} issue/leadtime combinations are not yet released "
+                f"by MARS and were not retrieved: {', '.join(withheld)}"
+            )
+        self.logger.info(f"Completed SEAS5 {self.variable['name']} MARS retrieval.")
+
     def run_pipeline(self):
         today = datetime.today()
         cur_year = today.year
@@ -208,6 +340,11 @@ class SEAS5Pipeline(Pipeline):
         max_leadtime_months = 7
 
         self.logger.info(f"Running SEAS5 pipeline in {self.mode} mode...")
+
+        # A variable with no real-time delivery only ever comes from the archive
+        if self.variable["realtime_start_year"] is None:
+            self.run_mars_archive()
+            return
 
         if self.backfill:
             self.logger.info("Checking for missing data and backfilling if needed...")
