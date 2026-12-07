@@ -4,7 +4,12 @@ from src.config.settings import load_pipeline_config
 from src.pipelines.seas5_pipeline import SEAS5Pipeline
 
 # Each variable has its own config file in src/config/
-VARIABLE_CONFIGS = {"precip": "seas5", "t2m": "seas5_t2m"}
+VARIABLE_CONFIGS = {
+    "precip": "seas5",
+    "t2m": "seas5_t2m",
+    # Precipitation members into the member store, with no COGs written
+    "precip-members": "seas5_precip_members",
+}
 
 
 def parse_arguments(base_parser):
@@ -25,7 +30,10 @@ def parse_arguments(base_parser):
         "--variable",
         choices=list(VARIABLE_CONFIGS),
         default="precip",
-        help="Variable to retrieve. t2m is only available from the MARS archive.",
+        help=(
+            "Variable to retrieve. t2m and precip-members are only retrieved from "
+            "the MARS archive."
+        ),
     )
     return parser.parse_args()
 

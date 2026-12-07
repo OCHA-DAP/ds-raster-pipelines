@@ -33,12 +33,13 @@ Layout, at `raster/seas5-members/monthly/seas5_members.zarr`:
 * Zarr format 2, because the pinned `xarray==2024.3.0` does not support format 3.
 * The mean array is the same array the COG is made from, before unit conversion. It makes a mean read about 50 times smaller than reading every member.
 
-Only temperature is written for now. Precipitation members before 2024 are in raw GRIBs in blob and can be added by a separate run. Delivery files (2024 on) are not written to the store, and a variable that has a real-time delivery is refused a member store until that is built.
+Temperature members are written by the temperature backfill. Precipitation members are written by a separate job that makes no COGs, so the existing precipitation COGs are never rewritten. It takes every year from MARS: the yearly GRIBs already in blob for 1981 to 2023, and new requests after that. Delivery files are not written to the store, because they carry no year in their name and are overwritten each year. The cost is that an issue is only complete in the store once MARS has released all its forecast months, about seven months after it is issued. A config that still takes some years from the delivery is refused a member store.
 
 ### Consequences
 
 * Good, because members become readable by area, lead time and issue with xarray, without touching a GRIB.
 * Good, because the stored mean is checked to be value-for-value the COG, which is the condition for ever deleting raw GRIBs.
+* Neutral, because that check applies only where the COG was made from MARS. Precipitation COGs from 2024 on were made from delivery files while the stored mean comes from MARS, so a difference there is not a fault in the store.
 * Bad, because the backfill job now needs `zarr` and holds a whole issue in memory (2.3 GB peak for 51 global members, against 1.6 GB without the store).
 * Bad, because each issue is about 220 small objects, written one request at a time. Measured on the prod 2025 run, a global 51-member issue takes about 16 s to write, COGs and store together.
 * Bad, because only one process may write at a time: every write updates the single chunk of the completeness record. The job allows one concurrent run.
