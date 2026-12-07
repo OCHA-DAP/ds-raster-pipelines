@@ -262,7 +262,7 @@ class SEAS5Pipeline(Pipeline):
                 issued_date_formatted = pd.to_datetime(issued_date).strftime("%Y-%m-%d")
                 # Average one issue date at a time. The file is read lazily, so this
                 # holds one issue's members in memory (about 0.6 GB for 51 global
-                # members, an estimated 1.6 GB at peak while averaging) instead of
+                # members, 1.6 GB at peak while averaging) instead of
                 # the whole year (about 7 GB).
                 ds_issue = ds.sel({"time": issued_date})
                 if self.member_store is not None:

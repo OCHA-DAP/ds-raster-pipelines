@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-04
 ---
 
@@ -40,7 +40,7 @@ Temperature members are written by the temperature backfill. Precipitation membe
 * Good, because members become readable by area, lead time and issue with xarray, without touching a GRIB.
 * Good, because the stored mean is checked to be value-for-value the COG, which is the condition for ever deleting raw GRIBs.
 * Bad, because the backfill job now needs `zarr` and holds a whole issue in memory (2.3 GB peak for 51 global members, against 1.6 GB without the store).
-* Bad, because each issue is about 220 small objects, written one request at a time. This adds run time to the backfill that has not yet been measured inside Azure.
+* Bad, because each issue is about 220 small objects, written one request at a time. Measured on the prod 2025 run, a global 51-member issue takes about 16 s to write, COGs and store together.
 * Bad, because only one process may write at a time: every write updates the single chunk of the completeness record. The job allows one concurrent run.
 * Bad, because the fixed `issued` axis has to be extended by hand before 2036.
 
