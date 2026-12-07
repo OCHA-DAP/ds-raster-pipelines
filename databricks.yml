@@ -170,8 +170,9 @@ resources:
       # Run by hand, like the temperature backfill, and rerun for recent years
       # as MARS releases their forecast months. It writes to the same store as
       # the temperature backfill but to its own arrays, so the two can run at
-      # the same time once both variables exist in the store. Do not start both
-      # for the first time together: each adds its variable to the store.
+      # the same time once both variables exist in the store. On a store that
+      # has neither variable yet, such as a new dev store, do not start both
+      # together: each adds its variable to the store.
       max_concurrent_runs: 1
 
       webhook_notifications:
