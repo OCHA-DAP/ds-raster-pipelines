@@ -267,6 +267,26 @@ def test_delivery_file_without_precipitation_raises(precip_pipeline):
     assert list(precip_pipeline.local_processed_dir.glob("*.tif")) == []
 
 
+def test_last_years_old_delivery_file_is_refused(precip_pipeline):
+    # The old names have no year. If a new file is late once ECMWF has stopped
+    # the old ones, the fallback finds last year's file for that month, and the
+    # year check must stop it being written as this year's issue
+    precip_pipeline.aws_bucket_name = "bucket"
+    last_years = delivery_dataset(
+        {"tprate": ONE_MM_PER_DAY}, issued="2025-12-01", valid_time="2026-01-01"
+    )
+    with patch(
+        "src.pipelines.seas5_pipeline.fsspec.filesystem",
+        return_value=FakeDelivery([OLD_DELIVERY_FILE]),
+    ), patch(
+        "src.pipelines.seas5_pipeline.xr.open_dataset", return_value=last_years
+    ):
+        filename = precip_pipeline.query_api(2026, issued_month=12, fc_month=12)
+        with pytest.raises(ValueError, match="Year mismatch"):
+            precip_pipeline.process_data(filename, 2026)
+    assert list(precip_pipeline.local_processed_dir.glob("*.tif")) == []
+
+
 def test_t2m_always_comes_from_mars(t2m_pipeline):
     # There is no real-time delivery for temperature, so recent years must not
     # be routed to the delivery bucket the way precipitation is
