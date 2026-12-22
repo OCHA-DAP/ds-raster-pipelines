@@ -1,0 +1,163 @@
+"""Storage back ends, the command line, and the Databricks job's library list."""
+
+import re
+import tomllib
+from pathlib import Path
+
+import pytest
+from tiny_glofas import TEST_VERSION
+
+from src.glofas import mirror
+from src.glofas.storage import AzureStorage, LocalStorage
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+# ---------------------------------------------------------------- storage
+def test_local_storage_mirrors_the_container_layout(tmp_path):
+    storage = LocalStorage(tmp_path, "glofas/v5/reanalysis")
+    storage.write_bytes("bronze/_jobs.json", b"{}")
+    assert (tmp_path / "global/glofas/v5/reanalysis/bronze/_jobs.json").is_file()
+    assert storage.size("bronze/_jobs.json") == 2
+    assert storage.size("bronze/nothing.nc") is None  # absent, not zero
+    assert storage.list_sizes("bronze") == {"_jobs.json": 2}
+    assert storage.list_sizes("no-such-folder") == {}
+
+
+def test_partial_download_never_looks_like_a_file(tmp_path):
+    """`run` treats a year's file in bronze as downloaded. A stream that ends
+    short of its declared length must leave nothing under that name."""
+    storage = LocalStorage(tmp_path, TEST_VERSION.prefix)
+    with pytest.raises(OSError, match="read 6 bytes, expected 100"):
+        storage.upload_stream("bronze/year.nc", iter([b"abc", b"def"]), length=100)
+    assert storage.size("bronze/year.nc") is None
+    assert storage.upload_stream("bronze/year.nc", iter([b"abc", b"def"]), 6) == 6
+    assert storage.read_bytes("bronze/year.nc") == b"abcdef"
+
+
+def test_azure_storage_names_the_missing_variable(monkeypatch):
+    """Misconfigured must not look like empty: a missing account or token is an
+    error that says which variable to set, never an empty listing."""
+    for name in ("STORAGE_ACCOUNT_DEV", "DSCI_AZ_BLOB_DEV_SAS"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(OSError, match="STORAGE_ACCOUNT_DEV is not set"):
+        AzureStorage("dev", TEST_VERSION.prefix)
+    monkeypatch.setenv("STORAGE_ACCOUNT_DEV", "account")
+    storage = AzureStorage("dev", TEST_VERSION.prefix)
+    with pytest.raises(OSError, match="DSCI_AZ_BLOB_DEV_SAS is not set"):
+        storage.size("cells.parquet")
+    with pytest.raises(ValueError, match="mode must be dev or prod"):
+        AzureStorage("local", TEST_VERSION.prefix)
+
+
+def test_dev_and_prod_use_their_own_account_and_tokens(monkeypatch):
+    monkeypatch.setenv("STORAGE_ACCOUNT_DEV", "devaccount")
+    monkeypatch.setenv("STORAGE_ACCOUNT_PROD", "prodaccount")
+    dev = AzureStorage("dev", TEST_VERSION.prefix)
+    prod = AzureStorage("prod", TEST_VERSION.prefix)
+    assert (dev.account, dev._read_sas, dev._write_sas) == (
+        "devaccount",
+        "DSCI_AZ_BLOB_DEV_SAS",
+        "DSCI_AZ_BLOB_DEV_SAS_WRITE",
+    )
+    assert (prod.account, prod._read_sas, prod._write_sas) == (
+        "prodaccount",
+        "DSCI_AZ_BLOB_PROD_SAS",
+        "DSCI_AZ_BLOB_PROD_SAS_WRITE",
+    )
+
+
+# ---------------------------------------------------------------- command line
+def test_version_has_no_default():
+    """v4 and v5 are different stores with different numbers. Nothing runs
+    unless the version is named."""
+    with pytest.raises(SystemExit):
+        mirror._parser().parse_args(
+            ["status", "--start-year", "2000", "--end-year", "2000"]
+        )
+    with pytest.raises(SystemExit):
+        mirror._parser().parse_args(["init"])
+
+
+def test_run_without_years_fails_at_once():
+    """The Databricks job passes its year parameters through, and they default
+    to empty. An empty year must stop the run before anything is requested."""
+    with pytest.raises(SystemExit):
+        mirror._parser().parse_args(
+            ["run", "--version", "v5", "--start-year", "", "--end-year", ""]
+        )
+
+
+def test_mode_defaults_to_local():
+    args = mirror._parser().parse_args(["init", "--version", "v5"])
+    assert args.mode == "local" and args.local_dir == "test_local"
+
+
+def test_short_last_year_flag_takes_true_or_false_as_text():
+    """A Databricks job parameter is text, so the option accepts `true`/`false`
+    as well as standing alone."""
+
+    def parse(*extra):
+        return (
+            mirror._parser()
+            .parse_args(
+                [
+                    "run",
+                    "--version",
+                    "v5",
+                    "--start-year",
+                    "2024",
+                    "--end-year",
+                    "2024",
+                    *extra,
+                ]
+            )
+            .allow_short_last_year
+        )
+
+    assert parse() is False
+    assert parse("--allow-short-last-year") is True
+    assert parse("--allow-short-last-year", "true") is True
+    assert parse("--allow-short-last-year", "false") is False
+    with pytest.raises(SystemExit):
+        parse("--allow-short-last-year", "maybe")
+
+
+def test_main_runs_a_command_on_local_storage(tmp_path):
+    """The path from the command line to a command, end to end, on local disk."""
+    assert (
+        mirror.main(
+            [
+                "status",
+                "--version",
+                "v5",
+                "--local-dir",
+                str(tmp_path),
+                "--start-year",
+                "2024",
+                "--end-year",
+                "2024",
+            ]
+        )
+        == 0
+    )
+    with pytest.raises(ValueError, match="is after --end-year"):
+        mirror.main(
+            ["status", "--version", "v5", "--start-year", "2024", "--end-year", "2023"]
+        )
+
+
+# ---------------------------------------------------------------- the job's libraries
+def test_job_installs_the_versions_in_the_lock_file():
+    """The Databricks job lists its own libraries. They are the versions CI
+    tests (uv.lock); this fails when one is bumped without the other."""
+    locked = {
+        p["name"].lower(): p["version"]
+        for p in tomllib.loads((REPO / "uv.lock").read_text())["package"]
+    }
+    bundle = (REPO / "databricks.yml").read_text()
+    block = bundle.split("glofas_libraries", 1)[1].split("timeout_seconds", 1)[0]
+    pins = dict(re.findall(r'package: "([A-Za-z0-9_.-]+)==([^"]+)"', block))
+    assert set(pins) == {"zarr", "adlfs", "azure-storage-blob", "netCDF4", "cdsapi"}
+    for name, version in pins.items():
+        assert locked[name.lower()] == version, name

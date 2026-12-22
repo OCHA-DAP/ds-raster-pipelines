@@ -26,3 +26,21 @@ jobs:
     - name: Run tests
       run: |
         python -m pytest tests/
+
+  # The GloFAS mirror has its own environment (pyproject.toml and uv.lock, see
+  # docs/decisions/0004-glofas-in-its-own-uv-environment.md) and its own test
+  # folder. The job above does not install it and does not run these tests.
+  test-glofas:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v6
+
+    - name: Install the GloFAS environment
+      # --locked: fail if uv.lock is out of date with pyproject.toml
+      run: uv sync --locked --group glofas --python 3.12
+
+    - name: Run GloFAS tests
+      run: uv run --group glofas python -m pytest tests_glofas
