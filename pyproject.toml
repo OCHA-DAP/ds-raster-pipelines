@@ -1,0 +1,35 @@
+# Only the GloFAS mirror uses this file. Every other pipeline in this repo
+# still installs from requirements.txt, and nothing here changes what they get:
+# the project itself declares no dependencies, and the GloFAS ones sit in a
+# dependency group that is installed only when asked for.
+#
+#   uv sync --group glofas
+#   uv run --group glofas python run_glofas_mirror.py --help
+#   uv run --group glofas pytest tests_glofas
+#
+# Why a second environment: the mirror is a Zarr v3 store (it needs sharding),
+# and the rest of the repo is pinned to zarr 2 by xarray==2024.3.0. See
+# docs/decisions/0004-glofas-in-its-own-uv-environment.md.
+[project]
+name = "ds-raster-pipelines"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+glofas = [
+    # 3.0.0 to 3.0.7 are yanked on PyPI
+    "zarr>=3.0.8",
+    "adlfs>=2024.12.0",
+    "azure-storage-blob>=12.20",
+    "netCDF4>=1.7",
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "requests",
+    "cdsapi>=0.7.7",
+    "pytest",
+]
