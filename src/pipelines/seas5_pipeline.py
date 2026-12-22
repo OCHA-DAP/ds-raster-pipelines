@@ -102,7 +102,15 @@ class SEAS5Pipeline(Pipeline):
         self, year, issued_month=None, fc_month=None, fc_months=None
     ):
         if self._source(year) == "aws":
-            return f"T8L{issued_month:02}010000{fc_month:02}______1.grib"
+            # A file of the real-time delivery under ECMWF's new names, which carry
+            # the issue date, the valid month and the forecast month (1 to 7).
+            # `fc_month` is the valid month.
+            leadtime = leadtime_utils.to_leadtime(issued_month, fc_month)
+            valid_year = leadtime_utils.to_fc_year(issued_month, year, leadtime)
+            return (
+                f"uno_t9_ifs-seas_od_msmm_fcmean_{year}{issued_month:02}01T000000Z_"
+                f"{valid_year}{fc_month:02}_M{leadtime + 1:02}.grib"
+            )
         elif issued_month is None:
             return f"{self.variable['raw_prefix']}_{year}.grib"
         elif not fc_months:
@@ -119,16 +127,39 @@ class SEAS5Pipeline(Pipeline):
                 f"_fc{fc_months[0]}-{fc_months[-1]}.grib"
             )
 
+    def _old_delivery_filename(self, issued_month, fc_month):
+        """
+        The name of a real-time delivery file before ECMWF's new names. It has no
+        year, so each file is replaced by the same month of the next year's issue.
+        """
+        return f"T8L{issued_month:02}010000{fc_month:02}______1.grib"
+
+    def _delivery_path(self, filename):
+        # Files in the delivery don't have `.grib`
+        return f"s3://{self.aws_bucket_name}/ecmwf/{filename.removesuffix('.grib')}"
+
     def _generate_processed_filename(self, issued_date, leadtime):
         return f"{self.variable['processed_prefix']}_em_i{issued_date}_lt{leadtime}.tif"
 
     def query_api(self, year, issued_month=None, fc_month=None, fc_months=None):
         if self._source(year) == "aws":
-            filename = self._generate_raw_filename(year, issued_month, fc_month)
-            aws_filename = filename.split(".")[0]  # File on AWS doesn't have `.grib`
-            s3_path = f"s3://{self.aws_bucket_name}/ecmwf/{aws_filename}"
             fs = fsspec.filesystem("s3")
-            with fs.open(s3_path) as f:
+            # ECMWF is moving the delivery to new file names. Until the old files
+            # stop, read the old one where the new one isn't there yet. The two
+            # hold the same precipitation (checked for the December 2026 issue).
+            new = self._generate_raw_filename(year, issued_month, fc_month)
+            old = self._old_delivery_filename(issued_month, fc_month)
+            available = [
+                name for name in (new, old) if fs.exists(self._delivery_path(name))
+            ]
+            if not available:
+                raise FileNotFoundError(
+                    f"Neither {new} nor {old} is in the real-time delivery, for the "
+                    f"{year}-{issued_month:02} issue and valid month {fc_month:02}."
+                )
+            filename = available[0]
+            self.logger.info(f"Reading {filename} from the real-time delivery")
+            with fs.open(self._delivery_path(filename)) as f:
                 with open(self.local_raw_dir / filename, "wb") as temp_file:
                     temp_file.write(f.read())
         else:
@@ -214,6 +245,14 @@ class SEAS5Pipeline(Pipeline):
                 filter_by_keys={"dataType": "fcmean"},
                 indexpath=(""),
             )
+            # ECMWF's new delivery files hold 2 m temperature as well as
+            # precipitation, so keep only this config's variable
+            name = self.variable["grib_name"]
+            if name not in ds.data_vars:
+                raise ValueError(
+                    f"{raw_filename} has no '{name}'. It holds {list(ds.data_vars)}."
+                )
+            ds = ds[[name]]
         else:
             ds = xr.open_dataset(
                 raw_file_path,

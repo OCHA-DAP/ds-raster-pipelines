@@ -1,3 +1,4 @@
+import io
 from datetime import datetime, timezone
 from unittest.mock import call, patch
 
@@ -133,13 +134,157 @@ def test_precip_filenames_are_unchanged(precip_pipeline):
     # Existing blobs and the downstream raster stats job depend on these names
     assert precip_pipeline._generate_raw_filename(2020) == "tprate_2020.grib"
     assert (
-        precip_pipeline._generate_raw_filename(2026, issued_month=11, fc_month=12)
+        precip_pipeline._old_delivery_filename(issued_month=11, fc_month=12)
         == "T8L1101000012______1.grib"
     )
     assert (
         precip_pipeline._generate_processed_filename("2020-06-01", 3)
         == "precip_em_i2020-06-01_lt3.tif"
     )
+
+
+def test_delivery_filenames_carry_the_issue_valid_and_forecast_month(precip_pipeline):
+    # `fc_month` is the valid month: December is forecast month 1 of a
+    # December issue, and June of the next year is forecast month 7
+    assert (
+        precip_pipeline._generate_raw_filename(2026, issued_month=12, fc_month=12)
+        == "uno_t9_ifs-seas_od_msmm_fcmean_20261201T000000Z_202612_M01.grib"
+    )
+    assert (
+        precip_pipeline._generate_raw_filename(2026, issued_month=12, fc_month=6)
+        == "uno_t9_ifs-seas_od_msmm_fcmean_20261201T000000Z_202706_M07.grib"
+    )
+
+
+NEW_DELIVERY_FILE = "uno_t9_ifs-seas_od_msmm_fcmean_20261201T000000Z_202612_M01"
+OLD_DELIVERY_FILE = "T8L1201000012______1"
+
+
+class FakeDelivery:
+    """Stands in for the delivery bucket, holding the files named in `names`."""
+
+    def __init__(self, names):
+        self.paths = {f"s3://bucket/ecmwf/{name}" for name in names}
+
+    def exists(self, path):
+        return path in self.paths
+
+    def open(self, path):
+        if path not in self.paths:
+            raise FileNotFoundError(path)
+        return io.BytesIO(path.encode())
+
+
+@pytest.mark.parametrize(
+    "in_bucket, expected",
+    [
+        ([NEW_DELIVERY_FILE, OLD_DELIVERY_FILE], NEW_DELIVERY_FILE),
+        ([OLD_DELIVERY_FILE], OLD_DELIVERY_FILE),
+    ],
+)
+def test_delivery_query_reads_the_new_file_and_the_old_one_only_without_it(
+    precip_pipeline, in_bucket, expected
+):
+    precip_pipeline.aws_bucket_name = "bucket"
+    with patch(
+        "src.pipelines.seas5_pipeline.fsspec.filesystem",
+        return_value=FakeDelivery(in_bucket),
+    ):
+        filename = precip_pipeline.query_api(2026, issued_month=12, fc_month=12)
+
+    assert filename == f"{expected}.grib"
+    assert (precip_pipeline.local_raw_dir / filename).read_bytes() == (
+        f"s3://bucket/ecmwf/{expected}".encode()
+    )
+
+
+def test_delivery_query_without_either_file_raises(precip_pipeline):
+    precip_pipeline.aws_bucket_name = "bucket"
+    with patch(
+        "src.pipelines.seas5_pipeline.fsspec.filesystem",
+        return_value=FakeDelivery([]),
+    ):
+        with pytest.raises(FileNotFoundError, match="Neither"):
+            precip_pipeline.query_api(2026, issued_month=12, fc_month=12)
+
+
+def delivery_dataset(values, issued, valid_time, n_members=3):
+    """
+    A synthetic stand-in for one real-time delivery file as cfgrib opens it with
+    `filter_by_keys={"dataType": "fcmean"}`: one issue and forecast month, so
+    `time` and `valid_time` are scalars. `values` maps each GRIB variable to a
+    value, and member `i` holds `value + i`.
+    """
+    lat = np.array([0.4, 0.0, -0.4])
+    lon = np.array([10.0, 10.4, 10.8, 11.2])
+    members = np.arange(n_members, dtype="float32").reshape(-1, 1, 1)
+    return xr.Dataset(
+        {
+            name: (
+                ("number", "latitude", "longitude"),
+                np.full((n_members, lat.size, lon.size), value, dtype="float32")
+                + members,
+            )
+            for name, value in values.items()
+        },
+        coords={
+            "number": np.arange(n_members),
+            "latitude": lat,
+            "longitude": lon,
+            "time": pd.Timestamp(issued),
+            "valid_time": pd.Timestamp(valid_time),
+        },
+    )
+
+
+def test_delivery_file_with_temperature_too_gives_a_precipitation_cog(
+    precip_pipeline,
+):
+    # ECMWF's new delivery files hold 2 m temperature as well as precipitation
+    ds = delivery_dataset(
+        {"tprate": ONE_MM_PER_DAY, "t2m": 280.0},
+        issued="2026-12-01",
+        valid_time="2027-01-01",
+        n_members=1,
+    )
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        precip_pipeline.process_data(f"{NEW_DELIVERY_FILE}.grib", 2026)
+
+    written = [p.name for p in precip_pipeline.local_processed_dir.glob("*.tif")]
+    assert written == ["precip_em_i2026-12-01_lt0.tif"]
+    da = rxr.open_rasterio(precip_pipeline.local_processed_dir / written[0])
+    assert da.sizes["band"] == 1
+    np.testing.assert_allclose(da.values, 1.0, rtol=1e-5)
+
+
+def test_delivery_file_without_precipitation_raises(precip_pipeline):
+    ds = delivery_dataset(
+        {"t2m": 280.0}, issued="2026-12-01", valid_time="2027-01-01"
+    )
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        with pytest.raises(ValueError, match="has no 'tprate'"):
+            precip_pipeline.process_data(f"{NEW_DELIVERY_FILE}.grib", 2026)
+    assert list(precip_pipeline.local_processed_dir.glob("*.tif")) == []
+
+
+def test_last_years_old_delivery_file_is_refused(precip_pipeline):
+    # The old names have no year. If a new file is late once ECMWF has stopped
+    # the old ones, the fallback finds last year's file for that month, and the
+    # year check must stop it being written as this year's issue
+    precip_pipeline.aws_bucket_name = "bucket"
+    last_years = delivery_dataset(
+        {"tprate": ONE_MM_PER_DAY}, issued="2025-12-01", valid_time="2026-01-01"
+    )
+    with patch(
+        "src.pipelines.seas5_pipeline.fsspec.filesystem",
+        return_value=FakeDelivery([OLD_DELIVERY_FILE]),
+    ), patch(
+        "src.pipelines.seas5_pipeline.xr.open_dataset", return_value=last_years
+    ):
+        filename = precip_pipeline.query_api(2026, issued_month=12, fc_month=12)
+        with pytest.raises(ValueError, match="Year mismatch"):
+            precip_pipeline.process_data(filename, 2026)
+    assert list(precip_pipeline.local_processed_dir.glob("*.tif")) == []
 
 
 def test_t2m_always_comes_from_mars(t2m_pipeline):
