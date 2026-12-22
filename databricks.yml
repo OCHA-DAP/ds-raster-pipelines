@@ -1,8 +1,10 @@
 # Databricks Asset Bundle for ds-raster-pipelines.
 #
-# This bundle defines TWO manual jobs, both fed from the ECMWF MARS archive: the
-# backfill of SEAS5 2 metre temperature, and the fill of the member store with
-# SEAS5 precipitation members. The four scheduled jobs of this repo (Run ERA5,
+# This bundle defines THREE manual jobs. Two are fed from the ECMWF MARS archive:
+# the backfill of SEAS5 2 metre temperature, and the fill of the member store
+# with SEAS5 precipitation members. The third mirrors the GloFAS reanalysis from
+# the Copernicus Early Warning Data Store; it has its own entry point and its
+# own libraries (see its comments). The four scheduled jobs of this repo (Run ERA5,
 # Run SEAS5, Run IMERG, Run FloodScan) are still configured in the workspace UI
 # and are NOT managed here; deploying this bundle does not touch them.
 #
@@ -213,6 +215,173 @@ resources:
               - --use-cache
           libraries: *seas5_mars_libraries
           timeout_seconds: 43200
+          max_retries: 0
+
+    glofas_reanalysis_mirror:
+      name: GloFAS Reanalysis Mirror
+      description: >-
+        Mirror the GloFAS consolidated reanalysis from the
+        [Copernicus Early Warning Data Store](https://ewds.climate.copernicus.eu/datasets/cems-glofas-historical)
+        into one (cell, time) Zarr store per GloFAS version
+        (global/glofas/<version>/reanalysis/q.zarr). One request per year;
+        rerun with the same years to resume.
+
+      tags:
+        databricks: job
+        type: dataset-ingest
+        kb: raster-pipelines
+        output_blob: global/glofas
+
+      permissions:
+        - group_name: dsci
+          level: CAN_MANAGE
+
+      git_source:
+        git_provider: gitHub
+        git_url: https://github.com/OCHA-DAP/ds-raster-pipelines.git
+        git_branch: ${var.git_branch}
+
+      # Run by hand. One run at a time: two runs loading years of the same
+      # five-year block would rewrite the same shards of the store.
+      max_concurrent_runs: 1
+
+      webhook_notifications:
+        on_failure:
+          - id: 395c611c-b698-48ce-a778-52a787a50db8
+
+      parameters:
+        - name: mode
+          default: ${var.mode}
+        # No defaults for the version or the years: a run started without them
+        # fails before it requests anything. v4 and v5 are different stores.
+        - name: version
+          default: ""
+        - name: start_year
+          default: ""
+        - name: end_year
+          default: ""
+        # "true" only when end_year is the last year of the product, whose file
+        # stops before 1 January. It is then recorded as incomplete.
+        - name: allow_short_last_year
+          default: "false"
+
+      job_clusters:
+        - job_cluster_key: main
+          new_cluster:
+            # The same single-node policy as the jobs above; it injects the blob
+            # tokens and the Copernicus key (CDSAPI_KEY) the run uses. That key
+            # is shared: the run keeps at most two requests at Copernicus at a
+            # time (--max-queued), so others on the key wait behind those two.
+            policy_id: "0017962FF5D1E3B9"
+            apply_policy_default_values: true
+            # 17.3 LTS, not the 18.x of the jobs above: it is the runtime the v4
+            # store was loaded on. It ships numpy 2.1, and zarr 3.4 needs numpy 2.
+            spark_version: "17.3.x-scala2.13"
+            # DS3_v2 (4 vCPU, 14 GB). The load reads a year's file from the
+            # node's disk one latitude band at a time; the v4 years peaked at
+            # 6 to 8 GB of memory, beside the Spark driver.
+            node_type_id: "Standard_DS3_v2"
+            data_security_mode: SINGLE_USER
+            cluster_log_conf:
+              dbfs:
+                destination: dbfs:/cluster-logs
+
+      # run_glofas_mirror.py, not run_pipeline.py: the mirror needs zarr 3, and
+      # run_pipeline.py is what the jobs above start on zarr 2.
+      tasks:
+        # The static maps and the cell index, then the empty store. Both skip
+        # what is already there, so they cost seconds on every later run.
+        - task_key: static
+          job_cluster_key: main
+          spark_python_task:
+            python_file: run_glofas_mirror.py
+            source: GIT
+            parameters:
+              - static
+              - --version
+              - "{{job.parameters.version}}"
+              - --mode
+              - "{{job.parameters.mode}}"
+          # The versions in uv.lock, which is what CI tests
+          # (tests_glofas/test_storage_and_cli.py fails if they drift apart).
+          # numpy, pandas, pyarrow and requests are the runtime's own.
+          libraries: &glofas_libraries
+            - pypi: {package: "zarr==3.4.2"}
+            - pypi: {package: "adlfs==2026.8.0"}
+            - pypi: {package: "azure-storage-blob==12.31.1"}
+            - pypi: {package: "netCDF4==1.7.6"}
+            - pypi: {package: "cdsapi==0.7.7"}
+          timeout_seconds: 3600
+          max_retries: 0
+
+        - task_key: init
+          depends_on:
+            - task_key: static
+          job_cluster_key: main
+          spark_python_task:
+            python_file: run_glofas_mirror.py
+            source: GIT
+            parameters:
+              - init
+              - --version
+              - "{{job.parameters.version}}"
+              - --mode
+              - "{{job.parameters.mode}}"
+          libraries: *glofas_libraries
+          timeout_seconds: 3600
+          max_retries: 0
+
+        - task_key: run
+          depends_on:
+            - task_key: init
+          job_cluster_key: main
+          spark_python_task:
+            python_file: run_glofas_mirror.py
+            source: GIT
+            parameters:
+              - run
+              - --version
+              - "{{job.parameters.version}}"
+              - --mode
+              - "{{job.parameters.mode}}"
+              - --start-year
+              - "{{job.parameters.start_year}}"
+              - --end-year
+              - "{{job.parameters.end_year}}"
+              - --allow-short-last-year
+              - "{{job.parameters.allow_short_last_year}}"
+              - --poll
+              - "120"
+          libraries: *glofas_libraries
+          # 12 h. A year is about 10 minutes at Copernicus plus the queue, so run
+          # ten to fifteen years at a time. A run that times out loses nothing:
+          # the request ids, the downloaded files and the loaded years are all
+          # recorded, and the next run with the same years carries on.
+          timeout_seconds: 43200
+          max_retries: 0           # a retry would start while requests are still queued
+
+        # What each year's request, file and load record look like, whether the
+        # run finished or not.
+        - task_key: status
+          depends_on:
+            - task_key: run
+          run_if: ALL_DONE
+          job_cluster_key: main
+          spark_python_task:
+            python_file: run_glofas_mirror.py
+            source: GIT
+            parameters:
+              - status
+              - --version
+              - "{{job.parameters.version}}"
+              - --mode
+              - "{{job.parameters.mode}}"
+              - --start-year
+              - "{{job.parameters.start_year}}"
+              - --end-year
+              - "{{job.parameters.end_year}}"
+          libraries: *glofas_libraries
+          timeout_seconds: 3600
           max_retries: 0
 
 targets:
