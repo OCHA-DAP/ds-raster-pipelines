@@ -26,3 +26,6 @@ variable:
   processed_prefix: precip
   # Issue years from this one onwards come from the real-time delivery instead of MARS
   realtime_start_year: 2024
+  # Until ECMWF stops the old `T8L…` delivery files, read one where the new file
+  # isn't in the delivery. Only precipitation has them.
+  old_delivery_names: true

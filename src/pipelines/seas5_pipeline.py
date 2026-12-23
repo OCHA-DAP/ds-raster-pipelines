@@ -137,17 +137,24 @@ class SEAS5Pipeline(Pipeline):
     def query_api(self, year, issued_month=None, fc_month=None, fc_months=None):
         if self._source(year) == "aws":
             fs = fsspec.filesystem("s3")
-            # ECMWF is moving the delivery to new file names. Until the old files
-            # stop, read the old one where the new one isn't there yet. The two
-            # hold the same precipitation (checked for the December 2026 issue).
             new = self._generate_raw_filename(year, issued_month, fc_month)
-            old = self._old_delivery_filename(issued_month, fc_month)
-            available = [
-                name for name in (new, old) if fs.exists(self._delivery_path(name))
-            ]
+            names = [new]
+            if self.variable.get("old_delivery_names", False):
+                # ECMWF is moving the delivery to new file names. Until the old
+                # files stop, read the old one where the new one isn't there
+                # yet. The two hold the same precipitation (checked for the
+                # December 2026 issue). The old files hold nothing else, so
+                # only a config that asks for them gets this.
+                names.append(self._old_delivery_filename(issued_month, fc_month))
+            available = [name for name in names if fs.exists(self._delivery_path(name))]
             if not available:
+                missing = (
+                    f"Neither {new} nor {names[1]} is"
+                    if len(names) == 2
+                    else f"{new} is not"
+                )
                 raise FileNotFoundError(
-                    f"Neither {new} nor {old} is in the real-time delivery, for the "
+                    f"{missing} in the real-time delivery, for the "
                     f"{year}-{issued_month:02} issue and valid month {fc_month:02}."
                 )
             filename = available[0]

@@ -551,6 +551,24 @@ def test_delivery_file_gives_a_t2m_cog_and_stores_that_lead_times_members(
     np.testing.assert_allclose(cog.x.values, store.x.values, atol=1e-9)
 
 
+def test_t2m_delivery_query_never_reads_an_old_name(t2m_delivery_pipeline):
+    # The old `T8L` files hold precipitation only. Falling back to one would
+    # end in "has no 't2m'", which hides that the new file has not arrived
+    t2m_delivery_pipeline.aws_bucket_name = "bucket"
+    new_file = "uno_t9_ifs-seas_od_msmm_fcmean_20270101T000000Z_202701_M01"
+    old_file = "T8L0101000001______1"
+    with patch(
+        "src.pipelines.seas5_pipeline.fsspec.filesystem",
+        return_value=FakeDelivery([old_file]),
+    ):
+        with pytest.raises(FileNotFoundError) as error:
+            t2m_delivery_pipeline.query_api(2027, issued_month=1, fc_month=1)
+
+    assert f"{new_file}.grib is not in the real-time delivery" in str(error.value)
+    assert "T8L" not in str(error.value)
+    assert list(t2m_delivery_pipeline.local_raw_dir.iterdir()) == []
+
+
 def test_delivery_files_of_one_issue_build_up_in_the_store(t2m_delivery_pipeline):
     # The delivery is one file per lead time, so an issue is written in 7 parts
     first = t2m_delivery_file(issued="2027-01-01", valid_time="2027-02-01")
