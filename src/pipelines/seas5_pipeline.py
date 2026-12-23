@@ -65,13 +65,6 @@ class SEAS5Pipeline(Pipeline):
         """
         if config is None:
             return None
-        if self.variable["realtime_start_year"] is not None:
-            raise ValueError(
-                f"'{self.variable['name']}' has a member store configured, but "
-                "members are only written from MARS files, and this variable also "
-                "comes from the real-time delivery. Remove `member_store` from its "
-                "config."
-            )
         # Imported here so that a variable without a member store, and the job
         # that runs it, does not need zarr installed
         from ..utils.member_store import MemberStore
@@ -217,10 +210,6 @@ class SEAS5Pipeline(Pipeline):
         self.save_raw_data(filename)
         return filename
 
-    def _ensemble_mean(self, ds):
-        """Takes the ensemble mean and converts to the unit the COG is stored in."""
-        return self._to_cog(ds.mean(dim="number"))
-
     def _to_cog(self, ds_mean):
         """Converts an ensemble mean to the unit and names the COG is stored in."""
         ds_mean = UNIT_CONVERSIONS[self.variable["name"]](ds_mean)
@@ -265,7 +254,12 @@ class SEAS5Pipeline(Pipeline):
 
         # Data coming from the AWS S3 bucket is structured slightly differently
         if self._source(year) == "aws":
-            ds_mean = self._ensemble_mean(ds)
+            if self.member_store is not None:
+                # The members are written too, so decode the file once here
+                # for both (51 global members of one lead time are 83 MB)
+                ds = ds.load()
+            ds_file_mean = ds.mean(dim="number")
+            ds_mean = self._to_cog(ds_file_mean)
 
             # Picking up dates from file metadata and checking year
             date_issued = pd.Timestamp(ds_mean['time'].values)
@@ -279,7 +273,15 @@ class SEAS5Pipeline(Pipeline):
             ds_mean, filename = self.process_after_2024(
                 ds_mean, date_issued, date_valid
             )
-            self.save_processed_data(ds_mean, filename)
+            if self.member_store is not None:
+                # After the year and date checks, so a file from another issue
+                # never reaches the store, and before the COG, as for MARS: a
+                # failure here stops the run with no COG written
+                self._write_members(
+                    ds, ds_file_mean, date_issued, leadtime=self.metadata["leadtime"]
+                )
+            if self.write_cogs:
+                self.save_processed_data(ds_mean, filename)
 
         # This data will be coming from the MARS API
         else:
@@ -342,13 +344,21 @@ class SEAS5Pipeline(Pipeline):
                     ds_sel_month = raster_utils.round_lat_lon(ds_sel_month, "y", "x")
                     self.save_processed_data(ds_sel_month, filename)
 
-    def _write_members(self, ds_issue, ds_issue_mean, issued_date):
-        """Writes one issue's members and their mean to the member store."""
+    def _write_members(self, ds_issue, ds_issue_mean, issued_date, leadtime=None):
+        """
+        Writes one issue's members and their mean to the member store.
+
+        A MARS file holds an issue's lead times along `forecastMonth`. A delivery
+        file holds a single lead time and has no such dimension, so its lead
+        time is given as `leadtime`.
+        """
         name = self.variable["grib_name"]
-        members = ds_issue[name].transpose(
-            "forecastMonth", "number", "latitude", "longitude"
-        )
-        mean = ds_issue_mean[name].transpose("forecastMonth", "latitude", "longitude")
+        members, mean = ds_issue[name], ds_issue_mean[name]
+        if leadtime is not None:
+            members = members.expand_dims(forecastMonth=[leadtime + 1])
+            mean = mean.expand_dims(forecastMonth=[leadtime + 1])
+        members = members.transpose("forecastMonth", "number", "latitude", "longitude")
+        mean = mean.transpose("forecastMonth", "latitude", "longitude")
         numbers = members.number.values.tolist()
         if numbers != list(range(len(numbers))):
             raise ValueError(

@@ -497,13 +497,96 @@ def test_members_out_of_order_are_refused(t2m_pipeline):
     assert not t2m_pipeline.member_store.local_root.exists()
 
 
-def test_member_store_on_a_variable_with_real_time_delivery_is_rejected(
-    tmp_path, monkeypatch
+@pytest.fixture
+def t2m_delivery_pipeline(tmp_path, monkeypatch):
+    # Temperature with its 2027 issues taken from the real-time delivery
+    variable = dict(
+        load_pipeline_config("seas5_t2m")["variable"], realtime_start_year=2027
+    )
+    return make_pipeline(
+        tmp_path, monkeypatch, config_name="seas5_t2m", variable=variable
+    )
+
+
+def t2m_delivery_file(issued, valid_time):
+    """
+    One delivery file holding both variables. Every temperature cell has its
+    own value, so that a mix-up of cells or members shows.
+    """
+    ds = delivery_dataset(
+        {"tprate": ONE_MM_PER_DAY, "t2m": 273.15}, issued=issued, valid_time=valid_time
+    )
+    ds["t2m"] = ds.t2m + np.arange(ds.t2m.size, dtype="float32").reshape(ds.t2m.shape)
+    return ds
+
+
+def test_delivery_file_gives_a_t2m_cog_and_stores_that_lead_times_members(
+    t2m_delivery_pipeline,
 ):
-    # Delivery files are not written to the store, so it would silently go stale
-    member_store = load_pipeline_config("seas5_t2m")["member_store"]
-    with pytest.raises(ValueError, match="only written from MARS files"):
-        make_pipeline(tmp_path, monkeypatch, member_store=member_store)
+    # A file's `valid_time` is the end of the month it covers: this one is
+    # February, lead time 1 of the January issue
+    ds = t2m_delivery_file(issued="2027-01-01", valid_time="2027-03-01")
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        t2m_delivery_pipeline.process_data("new_file.grib", 2027)
+
+    written = [p.name for p in t2m_delivery_pipeline.local_processed_dir.glob("*.tif")]
+    assert written == ["t2m_em_i2027-01-01_lt1.tif"]
+    cog = rxr.open_rasterio(t2m_delivery_pipeline.local_processed_dir / written[0])
+    assert cog.sizes["band"] == 1
+    assert cog.attrs["units"] == "degC"
+    assert (cog.attrs["year_valid"], cog.attrs["month_valid"]) == (2027, 2)
+    # Members of the first cell hold 273.15 K, 286.15 K and 299.15 K: 13 degC
+    np.testing.assert_allclose(cog.values[0, 0, 0], 13.0, atol=1e-3)
+
+    store = read_member_store(t2m_delivery_pipeline)
+    got = store.sel(issued="2027-01-01")
+    assert got.t2m_n_members.values.tolist() == [0, 3, 0, 0, 0, 0, 0]
+    # Members are kept exactly as delivered, in Kelvin, member i in slot i
+    np.testing.assert_array_equal(got.t2m.values[1, :3], ds.t2m.values)
+    assert np.isnan(got.t2m.values[1, 3:]).all()
+    assert store.t2m.attrs["units"] == "K"
+    # As for MARS: the stored mean, converted, is the COG value for value
+    np.testing.assert_array_equal(cog.values[0], got.t2m_mean.values[1] - 273.15)
+    np.testing.assert_allclose(cog.y.values, store.y.values, atol=1e-9)
+    np.testing.assert_allclose(cog.x.values, store.x.values, atol=1e-9)
+
+
+def test_delivery_files_of_one_issue_build_up_in_the_store(t2m_delivery_pipeline):
+    # The delivery is one file per lead time, so an issue is written in 7 parts
+    first = t2m_delivery_file(issued="2027-01-01", valid_time="2027-02-01")
+    second = t2m_delivery_file(issued="2027-01-01", valid_time="2027-03-01") + 5
+    for ds in (first, second):
+        with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+            t2m_delivery_pipeline.process_data("new_file.grib", 2027)
+
+    got = read_member_store(t2m_delivery_pipeline).sel(issued="2027-01-01")
+    assert got.t2m_n_members.values.tolist() == [3, 3, 0, 0, 0, 0, 0]
+    np.testing.assert_array_equal(got.t2m.values[0, :3], first.t2m.values)
+    np.testing.assert_array_equal(got.t2m.values[1, :3], second.t2m.values)
+
+
+def test_delivery_member_store_failure_leaves_no_cog(t2m_delivery_pipeline):
+    ds = t2m_delivery_file(issued="2027-01-01", valid_time="2027-02-01")
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        with patch.object(
+            t2m_delivery_pipeline.member_store,
+            "write_issue",
+            side_effect=OSError("blob down"),
+        ):
+            with pytest.raises(OSError, match="blob down"):
+                t2m_delivery_pipeline.process_data("new_file.grib", 2027)
+    assert list(t2m_delivery_pipeline.local_processed_dir.glob("*.tif")) == []
+
+
+def test_delivery_file_from_another_year_reaches_neither_store_nor_cog(
+    t2m_delivery_pipeline,
+):
+    ds = t2m_delivery_file(issued="2026-01-01", valid_time="2026-02-01")
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        with pytest.raises(ValueError, match="Year mismatch"):
+            t2m_delivery_pipeline.process_data("new_file.grib", 2027)
+    assert not t2m_delivery_pipeline.member_store.local_root.exists()
+    assert list(t2m_delivery_pipeline.local_processed_dir.glob("*.tif")) == []
 
 
 @pytest.fixture
@@ -564,6 +647,26 @@ def test_precip_members_share_raw_files_and_store_but_take_every_year_from_mars(
     # One store for both variables
     t2m_store = load_pipeline_config("seas5_t2m")["member_store"]
     assert precip_members_pipeline.member_store.path == t2m_store["path"]
+
+
+def test_cogs_switched_off_holds_for_delivery_files_too(tmp_path, monkeypatch):
+    # A members-only config that reads the delivery must not start writing COGs
+    variable = dict(
+        load_pipeline_config("seas5_precip_members")["variable"],
+        realtime_start_year=2027,
+    )
+    pipeline = make_pipeline(
+        tmp_path, monkeypatch, config_name="seas5_precip_members", variable=variable
+    )
+    ds = delivery_dataset(
+        {"tprate": ONE_MM_PER_DAY}, issued="2027-01-01", valid_time="2027-02-01"
+    )
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        pipeline.process_data("new_file.grib", 2027)
+
+    assert list(pipeline.local_processed_dir.glob("*.tif")) == []
+    got = read_member_store(pipeline).sel(issued="2027-01-01")
+    assert got.tprate_n_members.values.tolist() == [3, 0, 0, 0, 0, 0, 0]
 
 
 def test_cogs_switched_off_without_a_member_store_is_rejected(tmp_path, monkeypatch):
