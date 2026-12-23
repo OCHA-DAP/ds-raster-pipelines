@@ -287,11 +287,12 @@ def test_last_years_old_delivery_file_is_refused(precip_pipeline):
     assert list(precip_pipeline.local_processed_dir.glob("*.tif")) == []
 
 
-def test_t2m_always_comes_from_mars(t2m_pipeline):
-    # There is no real-time delivery for temperature, so recent years must not
-    # be routed to the delivery bucket the way precipitation is
+def test_t2m_source_switches_to_delivery_in_2027(t2m_pipeline):
+    # The delivery holds temperature from the January 2027 issue. Earlier
+    # issues, December 2026 included, stay with MARS: one source per issue
     assert t2m_pipeline._source(2023) == "mars"
     assert t2m_pipeline._source(2026) == "mars"
+    assert t2m_pipeline._source(2027) == "aws"
     assert t2m_pipeline._generate_raw_filename(2026) == "t2m_2026.grib"
     assert (
         t2m_pipeline._generate_processed_filename("2026-01-01", 0)
@@ -390,12 +391,110 @@ def test_full_year_precip_mars_request_is_unchanged(precip_pipeline):
     assert target.name == "tprate_2016.grib"
 
 
-@pytest.mark.parametrize("flag", ["is_update", "backfill"])
-def test_t2m_rejects_update_and_backfill(t2m_pipeline, flag):
-    # The archive never holds the latest forecast, so these modes cannot work
-    setattr(t2m_pipeline, flag, True)
-    with pytest.raises(ValueError, match="only retrieved from the MARS archive"):
+@patch("src.pipelines.seas5_pipeline.SEAS5Pipeline.process_data")
+@patch("src.pipelines.seas5_pipeline.SEAS5Pipeline.get_raw_data")
+def test_t2m_update_reads_this_months_issue_from_the_delivery(
+    mock_get_raw_data, mock_process_data, t2m_pipeline
+):
+    t2m_pipeline.is_update = True
+    t2m_pipeline.start_year = t2m_pipeline.end_year = None
+    mock_get_raw_data.side_effect = lambda **kwargs: f"file_{kwargs['fc_month']}.grib"
+    now = datetime(2027, 11, 5, 12, 30, tzinfo=timezone.utc)
+    with patch.object(t2m_pipeline, "_now", return_value=now):
         t2m_pipeline.run_pipeline()
+
+    # The 7 valid months of the November issue, across the year boundary
+    valid_months = [11, 12, 1, 2, 3, 4, 5]
+    assert mock_get_raw_data.call_args_list == [
+        call(year=2027, issued_month=11, fc_month=month) for month in valid_months
+    ]
+    assert mock_process_data.call_args_list == [
+        call(f"file_{month}.grib", 2027) for month in valid_months
+    ]
+
+
+@patch("src.pipelines.seas5_pipeline.SEAS5Pipeline.get_raw_data")
+def test_t2m_update_before_the_delivery_holds_temperature_is_refused(
+    mock_get_raw_data, t2m_pipeline
+):
+    # The December 2026 issue is MARS-only, and MARS has no route for --update
+    t2m_pipeline.is_update = True
+    t2m_pipeline.start_year = t2m_pipeline.end_year = None
+    now = datetime(2026, 12, 23, tzinfo=timezone.utc)
+    with patch.object(t2m_pipeline, "_now", return_value=now):
+        with pytest.raises(ValueError, match="2026-12 issue comes from the MARS"):
+            t2m_pipeline.run_pipeline()
+    mock_get_raw_data.assert_not_called()
+
+
+@patch("src.pipelines.seas5_pipeline.SEAS5Pipeline.get_raw_data")
+@pytest.mark.parametrize("years", [(2026, 2027), (2027, 2027)])
+def test_t2m_year_range_reaching_the_delivery_years_is_refused(
+    mock_get_raw_data, t2m_pipeline, years
+):
+    # An issue must never come from both sources. Refused before any request,
+    # so the MARS-only years of the range are not retrieved either
+    t2m_pipeline.start_year, t2m_pipeline.end_year = years
+    now = datetime(2028, 9, 1, tzinfo=timezone.utc)
+    with patch.object(t2m_pipeline, "_now", return_value=now):
+        with pytest.raises(ValueError, match="only used up to 2026"):
+            t2m_pipeline.run_pipeline()
+    mock_get_raw_data.assert_not_called()
+
+
+def test_t2m_rejects_backfill(t2m_pipeline):
+    t2m_pipeline.backfill = True
+    with pytest.raises(ValueError, match="--backfill is not supported for 't2m'"):
+        t2m_pipeline.run_pipeline()
+
+
+def test_t2m_update_with_a_year_range_is_refused(t2m_pipeline):
+    # Two requests in one: doing only one of them would hide the other
+    t2m_pipeline.is_update = True
+    t2m_pipeline.start_year, t2m_pipeline.end_year = 2020, 2020
+    with pytest.raises(ValueError, match="--update takes no year range"):
+        t2m_pipeline.run_pipeline()
+
+
+@pytest.mark.parametrize("flag", ["is_update", "backfill"])
+def test_precip_members_reject_update_and_backfill(precip_members_pipeline, flag):
+    # A variable with no delivery only has the archive, which never holds the
+    # latest forecast, so these modes cannot work
+    setattr(precip_members_pipeline, flag, True)
+    with pytest.raises(ValueError, match="only retrieved from the MARS archive"):
+        precip_members_pipeline.run_pipeline()
+
+
+@patch("src.pipelines.seas5_pipeline.SEAS5Pipeline.process_data")
+@patch("src.pipelines.seas5_pipeline.SEAS5Pipeline.get_raw_data")
+def test_precip_members_still_take_2027_from_mars(
+    mock_get_raw_data, mock_process_data, precip_members_pipeline
+):
+    # The refusal of delivery years is only for a variable that has a delivery
+    precip_members_pipeline.start_year = precip_members_pipeline.end_year = 2027
+    now = datetime(2028, 9, 1, tzinfo=timezone.utc)
+    with patch.object(precip_members_pipeline, "_now", return_value=now):
+        precip_members_pipeline.run_pipeline()
+    assert mock_get_raw_data.call_args_list == [call(year=2027)]
+
+
+@patch("src.pipelines.seas5_pipeline.SEAS5Pipeline.process_data")
+@patch("src.pipelines.seas5_pipeline.SEAS5Pipeline.get_raw_data")
+def test_precip_update_with_backfill_keeps_its_routes(
+    mock_get_raw_data, mock_process_data, precip_pipeline
+):
+    # Precipitation's routes are not the temperature ones: --backfill is not
+    # refused, and --update reads this month's issue whatever the year range
+    precip_pipeline.is_update = precip_pipeline.backfill = True
+    with patch("src.pipelines.seas5_pipeline.datetime") as mock_datetime, patch.object(
+        precip_pipeline, "check_coverage", return_value=([], 100.0)
+    ):
+        mock_datetime.today.return_value = datetime(2027, 1, 5)
+        precip_pipeline.run_pipeline()
+
+    assert mock_get_raw_data.call_args_list == [
+        call(year=2027, issued_month=1, fc_month=month) for month in range(1, 8)
+    ]
 
 
 def test_t2m_requires_a_year_range(t2m_pipeline):
@@ -497,17 +596,6 @@ def test_members_out_of_order_are_refused(t2m_pipeline):
     assert not t2m_pipeline.member_store.local_root.exists()
 
 
-@pytest.fixture
-def t2m_delivery_pipeline(tmp_path, monkeypatch):
-    # Temperature with its 2027 issues taken from the real-time delivery
-    variable = dict(
-        load_pipeline_config("seas5_t2m")["variable"], realtime_start_year=2027
-    )
-    return make_pipeline(
-        tmp_path, monkeypatch, config_name="seas5_t2m", variable=variable
-    )
-
-
 def t2m_delivery_file(issued, valid_time):
     """
     One delivery file holding both variables. Every temperature cell has its
@@ -521,24 +609,24 @@ def t2m_delivery_file(issued, valid_time):
 
 
 def test_delivery_file_gives_a_t2m_cog_and_stores_that_lead_times_members(
-    t2m_delivery_pipeline,
+    t2m_pipeline,
 ):
     # A file's `valid_time` is the end of the month it covers: this one is
     # February, lead time 1 of the January issue
     ds = t2m_delivery_file(issued="2027-01-01", valid_time="2027-03-01")
     with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
-        t2m_delivery_pipeline.process_data("new_file.grib", 2027)
+        t2m_pipeline.process_data("new_file.grib", 2027)
 
-    written = [p.name for p in t2m_delivery_pipeline.local_processed_dir.glob("*.tif")]
+    written = [p.name for p in t2m_pipeline.local_processed_dir.glob("*.tif")]
     assert written == ["t2m_em_i2027-01-01_lt1.tif"]
-    cog = rxr.open_rasterio(t2m_delivery_pipeline.local_processed_dir / written[0])
+    cog = rxr.open_rasterio(t2m_pipeline.local_processed_dir / written[0])
     assert cog.sizes["band"] == 1
     assert cog.attrs["units"] == "degC"
     assert (cog.attrs["year_valid"], cog.attrs["month_valid"]) == (2027, 2)
     # Members of the first cell hold 273.15 K, 286.15 K and 299.15 K: 13 degC
     np.testing.assert_allclose(cog.values[0, 0, 0], 13.0, atol=1e-3)
 
-    store = read_member_store(t2m_delivery_pipeline)
+    store = read_member_store(t2m_pipeline)
     got = store.sel(issued="2027-01-01")
     assert got.t2m_n_members.values.tolist() == [0, 3, 0, 0, 0, 0, 0]
     # Members are kept exactly as delivered, in Kelvin, member i in slot i
@@ -551,10 +639,10 @@ def test_delivery_file_gives_a_t2m_cog_and_stores_that_lead_times_members(
     np.testing.assert_allclose(cog.x.values, store.x.values, atol=1e-9)
 
 
-def test_t2m_delivery_query_never_reads_an_old_name(t2m_delivery_pipeline):
+def test_t2m_delivery_query_never_reads_an_old_name(t2m_pipeline):
     # The old `T8L` files hold precipitation only. Falling back to one would
     # end in "has no 't2m'", which hides that the new file has not arrived
-    t2m_delivery_pipeline.aws_bucket_name = "bucket"
+    t2m_pipeline.aws_bucket_name = "bucket"
     new_file = "uno_t9_ifs-seas_od_msmm_fcmean_20270101T000000Z_202701_M01"
     old_file = "T8L0101000001______1"
     with patch(
@@ -562,49 +650,49 @@ def test_t2m_delivery_query_never_reads_an_old_name(t2m_delivery_pipeline):
         return_value=FakeDelivery([old_file]),
     ):
         with pytest.raises(FileNotFoundError) as error:
-            t2m_delivery_pipeline.query_api(2027, issued_month=1, fc_month=1)
+            t2m_pipeline.query_api(2027, issued_month=1, fc_month=1)
 
     assert f"{new_file}.grib is not in the real-time delivery" in str(error.value)
     assert "T8L" not in str(error.value)
-    assert list(t2m_delivery_pipeline.local_raw_dir.iterdir()) == []
+    assert list(t2m_pipeline.local_raw_dir.iterdir()) == []
 
 
-def test_delivery_files_of_one_issue_build_up_in_the_store(t2m_delivery_pipeline):
+def test_delivery_files_of_one_issue_build_up_in_the_store(t2m_pipeline):
     # The delivery is one file per lead time, so an issue is written in 7 parts
     first = t2m_delivery_file(issued="2027-01-01", valid_time="2027-02-01")
     second = t2m_delivery_file(issued="2027-01-01", valid_time="2027-03-01") + 5
     for ds in (first, second):
         with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
-            t2m_delivery_pipeline.process_data("new_file.grib", 2027)
+            t2m_pipeline.process_data("new_file.grib", 2027)
 
-    got = read_member_store(t2m_delivery_pipeline).sel(issued="2027-01-01")
+    got = read_member_store(t2m_pipeline).sel(issued="2027-01-01")
     assert got.t2m_n_members.values.tolist() == [3, 3, 0, 0, 0, 0, 0]
     np.testing.assert_array_equal(got.t2m.values[0, :3], first.t2m.values)
     np.testing.assert_array_equal(got.t2m.values[1, :3], second.t2m.values)
 
 
-def test_delivery_member_store_failure_leaves_no_cog(t2m_delivery_pipeline):
+def test_delivery_member_store_failure_leaves_no_cog(t2m_pipeline):
     ds = t2m_delivery_file(issued="2027-01-01", valid_time="2027-02-01")
     with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
         with patch.object(
-            t2m_delivery_pipeline.member_store,
+            t2m_pipeline.member_store,
             "write_issue",
             side_effect=OSError("blob down"),
         ):
             with pytest.raises(OSError, match="blob down"):
-                t2m_delivery_pipeline.process_data("new_file.grib", 2027)
-    assert list(t2m_delivery_pipeline.local_processed_dir.glob("*.tif")) == []
+                t2m_pipeline.process_data("new_file.grib", 2027)
+    assert list(t2m_pipeline.local_processed_dir.glob("*.tif")) == []
 
 
 def test_delivery_file_from_another_year_reaches_neither_store_nor_cog(
-    t2m_delivery_pipeline,
+    t2m_pipeline,
 ):
     ds = t2m_delivery_file(issued="2026-01-01", valid_time="2026-02-01")
     with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
         with pytest.raises(ValueError, match="Year mismatch"):
-            t2m_delivery_pipeline.process_data("new_file.grib", 2027)
-    assert not t2m_delivery_pipeline.member_store.local_root.exists()
-    assert list(t2m_delivery_pipeline.local_processed_dir.glob("*.tif")) == []
+            t2m_pipeline.process_data("new_file.grib", 2027)
+    assert not t2m_pipeline.member_store.local_root.exists()
+    assert list(t2m_pipeline.local_processed_dir.glob("*.tif")) == []
 
 
 @pytest.fixture

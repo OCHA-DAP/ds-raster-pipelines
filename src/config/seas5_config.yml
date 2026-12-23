@@ -29,3 +29,8 @@ variable:
   # Until ECMWF stops the old `T8L…` delivery files, read one where the new file
   # isn't in the delivery. Only precipitation has them.
   old_delivery_names: true
+  # Keeps the routes precipitation has always had: --start-year/--end-year asks
+  # MARS for whole years, and --backfill fills issue dates that have no COG from
+  # the delivery. Without this key a year range goes to the MARS archive with its
+  # release rule and stops before `realtime_start_year`, and --backfill is refused.
+  legacy_routing: true

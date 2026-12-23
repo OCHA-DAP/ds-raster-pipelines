@@ -429,6 +429,15 @@ class SEAS5Pipeline(Pipeline):
             )
         if self.start_year is None or self.end_year is None:
             raise ValueError("--start-year and --end-year are both required.")
+        realtime_start_year = self.variable["realtime_start_year"]
+        if realtime_start_year is not None and self.end_year >= realtime_start_year:
+            # Checked before any request, so an issue never comes from both sources
+            raise ValueError(
+                f"'{self.variable['name']}' issues from {realtime_start_year} come "
+                "from the real-time delivery (--update), so the MARS archive is "
+                f"only used up to {realtime_start_year - 1}. Got --end-year "
+                f"{self.end_year}."
+            )
 
         now = self._now()
         all_fc_months = list(range(1, MAX_FORECAST_MONTHS + 1))
@@ -469,6 +478,53 @@ class SEAS5Pipeline(Pipeline):
             )
         self.logger.info(f"Completed SEAS5 {self.variable['name']} MARS retrieval.")
 
+    def run_delivery_or_archive(self):
+        """
+        Runs a variable whose issues come from the real-time delivery from
+        `realtime_start_year` and from the MARS archive before.
+
+        --update reads this month's issue from the delivery. A year range goes
+        to the archive (`run_mars_archive`), which refuses the delivery's years.
+        """
+        name = self.variable["name"]
+        realtime_start_year = self.variable["realtime_start_year"]
+        if self.backfill:
+            # --backfill looks for issue dates with no COG at all. It would miss
+            # an issue MARS has only partly released, and has no way to fetch
+            # a missing one from MARS.
+            raise ValueError(
+                f"--backfill is not supported for '{name}'. Use --update for this "
+                "month's issue from the real-time delivery, or --start-year and "
+                f"--end-year for issues before {realtime_start_year} from the MARS "
+                "archive."
+            )
+        if not self.is_update:
+            self.run_mars_archive()
+            return
+        if self.start_year is not None or self.end_year is not None:
+            raise ValueError(
+                "--update takes no year range: it reads this month's issue from "
+                "the real-time delivery. Run --start-year and --end-year separately."
+            )
+
+        now = self._now()
+        if self._source(now.year) != "aws":
+            raise ValueError(
+                f"--update reads the real-time delivery, which holds '{name}' from "
+                f"the {realtime_start_year} issues. The {now.year}-{now.month:02} "
+                "issue comes from the MARS archive: use --start-year and --end-year."
+            )
+        self.logger.info(
+            f"Retrieving the SEAS5 {name} {now.year}-{now.month:02} issue from the "
+            "real-time delivery..."
+        )
+        for fc_month in leadtime_utils.leadtime_months(now.month, MAX_FORECAST_MONTHS):
+            raw_filename = self.get_raw_data(
+                year=now.year, issued_month=now.month, fc_month=fc_month
+            )
+            self.process_data(raw_filename, now.year)
+        self.logger.info(f"Completed SEAS5 {name} update.")
+
     def run_pipeline(self):
         today = datetime.today()
         cur_year = today.year
@@ -480,6 +536,12 @@ class SEAS5Pipeline(Pipeline):
         # A variable with no real-time delivery only ever comes from the archive
         if self.variable["realtime_start_year"] is None:
             self.run_mars_archive()
+            return
+
+        # Everything below is precipitation's own routing, kept for the config
+        # that asks for it
+        if not self.variable.get("legacy_routing", False):
+            self.run_delivery_or_archive()
             return
 
         if self.backfill:
