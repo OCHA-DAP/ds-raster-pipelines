@@ -657,6 +657,31 @@ def test_t2m_delivery_query_never_reads_an_old_name(t2m_pipeline):
     assert list(t2m_pipeline.local_raw_dir.iterdir()) == []
 
 
+def test_delivery_members_are_read_without_decoding_unused_coordinates(
+    t2m_pipeline,
+):
+    # A real delivery file has a `step` coordinate the pipeline never uses, and
+    # decoding it fails with some pandas versions (found on a local run against
+    # the December 2026 files). Reading the members must not depend on it
+    import dask
+    import dask.array
+
+    def undecodable():
+        raise AssertionError("the unused `step` coordinate was decoded")
+
+    step = dask.array.from_delayed(
+        dask.delayed(undecodable)(), shape=(), dtype="timedelta64[ns]"
+    )
+    ds = t2m_delivery_file(issued="2027-01-01", valid_time="2027-02-01")
+    ds = ds.assign_coords(step=((), step))
+    with patch("src.pipelines.seas5_pipeline.xr.open_dataset", return_value=ds):
+        t2m_pipeline.process_data("new_file.grib", 2027)
+
+    got = read_member_store(t2m_pipeline).sel(issued="2027-01-01")
+    assert got.t2m_n_members.values.tolist() == [3, 0, 0, 0, 0, 0, 0]
+    assert len(list(t2m_pipeline.local_processed_dir.glob("*.tif"))) == 1
+
+
 def test_delivery_files_of_one_issue_build_up_in_the_store(t2m_pipeline):
     # The delivery is one file per lead time, so an issue is written in 7 parts
     first = t2m_delivery_file(issued="2027-01-01", valid_time="2027-02-01")

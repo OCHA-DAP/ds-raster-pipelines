@@ -262,9 +262,12 @@ class SEAS5Pipeline(Pipeline):
         # Data coming from the AWS S3 bucket is structured slightly differently
         if self._source(year) == "aws":
             if self.member_store is not None:
-                # The members are written too, so decode the file once here
-                # for both (51 global members of one lead time are 83 MB)
-                ds = ds.load()
+                # The members are written too, so decode them once here for
+                # both (51 global members of one lead time are 83 MB). Only the
+                # members: `ds.load()` would also decode the file's `step`
+                # coordinate, which nothing uses and some pandas versions
+                # cannot decode.
+                ds = ds.assign({name: ds[name].variable.load()})
             ds_file_mean = ds.mean(dim="number")
             ds_mean = self._to_cog(ds_file_mean)
 
