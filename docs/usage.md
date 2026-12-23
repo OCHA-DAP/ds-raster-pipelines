@@ -30,7 +30,10 @@ These options are available for both pipelines:
 - `--start-year YEAR`: Start year for data processing. Min 1981.
 - `--end-year YEAR`: End year for data processing. Max 2024.
 - `--update`: Get data from **this month** if available
-- `--variable {precip,t2m}`: Variable to retrieve (default: precip). `t2m` (2 metre temperature) comes from the MARS archive only, so it needs `--start-year` and `--end-year` and does not support `--update` or `--backfill`. Forecast months that MARS has not released yet are skipped and listed in the log; rerun the same years later to pick them up.
+- `--variable {precip,t2m}`: Variable to retrieve (default: precip). `t2m` (2 metre temperature) has one source per issue (see `docs/decisions/0003`):
+  - Issues from January 2027 come from the real-time delivery. `--update` reads this month's issue, with all 7 lead times. It takes no year range and only reads the current month, so a failed run has to be rerun within the month.
+  - Issues up to December 2026 come from the MARS archive, with `--start-year` and `--end-year` (2026 at most). Forecast months that MARS has not released yet are skipped and listed in the log; rerun the same years later to pick them up.
+  - `--backfill` is not supported.
 
 ## IMERG Options
 
@@ -83,6 +86,11 @@ These options are available for both pipelines:
 7. Retrieve SEAS5 2 metre temperature from MARS for 2016-2020 and save in dev storage:
    ```
    python run_pipeline.py seas5 --variable t2m --mode dev --start-year 2016 --end-year 2020
+   ```
+
+8. Get this month's SEAS5 2 metre temperature issue from the real-time delivery and save in production storage:
+   ```
+   python run_pipeline.py seas5 --variable t2m --mode prod --update
    ```
 
 Note: Ensure you have set up the necessary environment variables and dependencies before running the pipelines.

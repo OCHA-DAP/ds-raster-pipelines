@@ -284,9 +284,9 @@ class SEAS5Pipeline(Pipeline):
                 ds_mean, date_issued, date_valid
             )
             if self.member_store is not None:
-                # After the year and date checks, so a file from another issue
-                # never reaches the store, and before the COG, as for MARS: a
-                # failure here stops the run with no COG written
+                # After the year check, so a file from another year never
+                # reaches the store, and before the COG, as for MARS: a failure
+                # here stops the run with no COG written
                 self._write_members(
                     ds, ds_file_mean, date_issued, leadtime=self.metadata["leadtime"]
                 )

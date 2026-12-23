@@ -5,6 +5,8 @@ date: 2026-12-04
 
 # Keep SEAS5 ensemble members in a Zarr store, written during the backfill
 
+> **Amended by [ADR 0003](0003-seas5-temperature-from-the-real-time-delivery-from-2027.md).** Members are now also written from ECMWF's new delivery files, which carry the issue date in their name. The statements below that delivery files are not written to the store, and that a config taking some years from the delivery is refused a member store, no longer hold.
+
 ## Context and Problem Statement
 
 The SEAS5 pipeline publishes one COG per issue and lead time holding the ensemble mean. The members themselves (25 before 2017, 51 after) only exist in the raw GRIBs, which are global files nobody can read a country out of without downloading them whole. Work that needs the spread of the forecast, such as tercile probabilities, has no usable source (issue #73). Where should the members be kept, and when should they be written?
