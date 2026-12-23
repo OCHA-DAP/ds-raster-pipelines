@@ -48,6 +48,30 @@ These options are available for both pipelines:
 - `--baseline-update [YEAR]`, `-b [YEAR]`: Generate the baseline lookup file for the 10 years previous to YEAR. Off by default; if passed without YEAR, the current year is used.
 - `--update`: Get data from **yesterday** if available
 
+## GloFAS reanalysis mirror
+
+GloFAS is not run through `run_pipeline.py`. It has its own entry point and environment (see the README):
+
+```
+uv run --group glofas python run_glofas_mirror.py <command> --version {v4,v5} [options]
+```
+
+- `--version {v4,v5}`: GloFAS version. Required: each version is its own store.
+- `--mode {local,dev,prod}`: where the mirror is kept (default: local, under `--local-dir`, default `test_local`)
+
+Commands:
+
+- `static`: download ECMWF's upstream-area and drain-direction maps and build the cell index. Skips what is there.
+- `init`: create the empty store. Does nothing if it exists.
+- `run --start-year YEAR --end-year YEAR`: for each year, request it from Copernicus, save the file, load it into the store and record it. Every step is skipped if already done, so a stopped run is started again with the same years.
+  - `--max-queued N`: requests kept at Copernicus at a time (default 2). The key is shared, and Copernicus serves one request per key at a time.
+  - `--allow-short-last-year`: accept an end year whose file stops before 1 January (the last year of the product).
+  - `--href URL`: use a result link Copernicus already holds, for one year, and request nothing.
+- `fetch`, `load`: the two halves of `run`.
+- `status --start-year YEAR --end-year YEAR`: per year, the request, the saved file and the load record.
+
+A year takes about 10 minutes at Copernicus, plus the queue, and about 10 minutes to load. On Databricks the job is `GloFAS Reanalysis Mirror` in `databricks.yml`.
+
 ## Examples
 
 1. Run ERA5 pipeline in local mode for years 2020-2022:
@@ -83,6 +107,11 @@ These options are available for both pipelines:
 7. Retrieve SEAS5 2 metre temperature from MARS for 2016-2020 and save in dev storage:
    ```
    python run_pipeline.py seas5 --variable t2m --mode dev --start-year 2016 --end-year 2020
+   ```
+
+8. Show what is loaded in the GloFAS v5 mirror on dev storage:
+   ```
+   uv run --group glofas python run_glofas_mirror.py status --version v5 --mode dev --start-year 1980 --end-year 2025
    ```
 
 Note: Ensure you have set up the necessary environment variables and dependencies before running the pipelines.

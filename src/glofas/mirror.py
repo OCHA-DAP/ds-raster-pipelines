@@ -1,0 +1,979 @@
+"""Mirror the GloFAS consolidated reanalysis from EWDS into the team blob as one (cell, time) Zarr.
+
+Why: EWDS serves the reanalysis one request at a time per key, caps a request at about one
+year of days, and queues for hours. The cheapest request is the whole globe for one year
+(about 2.5 GB, about 10 minutes of server time), so one request per year covers the record
+once, and this module turns those files into a store any point can be read from in one small
+fetch. Design and rejected layouts: docs/decisions/0003-glofas-reanalysis-mirror.md.
+
+Layout, container `global`, one folder per GloFAS version:
+
+    glofas/<v>/reanalysis/bronze/glofas_<v>_consolidated_<year>.nc   EWDS file as served (global, one year)
+    glofas/<v>/reanalysis/bronze/_jobs.json                         EWDS request ids per year (resume ledger)
+    glofas/<v>/reanalysis/q.zarr/_loaded/<year>.json                one record per loaded year (the load ledger)
+    glofas/<v>/reanalysis/static/                                   ECMWF upstream-area and drain-direction files
+    glofas/<v>/reanalysis/cells.parquet    one row per land cell: cell, row, col, lat, lon, uparea_km2, downstream_cell
+    glofas/<v>/reanalysis/q.zarr           zarr v3 group: q (cell, time) float32 m3/s; time; lat; lon; uparea_km2
+
+Cells are every land cell of the GloFAS grid (where the upstream-area map is finite), in
+row-major order of the 0.05 degree grid, so a latitude band is a contiguous cell range and the
+yearly load writes each band once. `q` is sharded 4,096 cells x 1,826 days (five years) with
+inner chunks of 64 cells x 1,826 days: one point's whole history is about ten fetches of about
+150 KB, and a new year rewrites one shard column, never the store.
+
+Time is stored exactly as EWDS stamps it: `valid_time` marks the END of the 24 h averaging
+window, so a year's file runs 2 January to 1 January of the next year, and the value at T is
+the mean discharge over [T-1d, T]. The convention is written into the array attributes. The
+time array counts days since 1979-01-01 for every version, so readers need one rule.
+
+Every invariant is enforced while loading: the discharge NaN mask equals the land mask on
+every day, the file's coordinates equal the index coordinates, the days are consecutive and
+land inside the time axis. A violation raises before anything of that band is written, and
+the year gets no load record.
+
+Three ledgers make `run` resumable at any step: bronze/_jobs.json (EWDS request id, time and
+attempt count per year), the bronze file itself, and q.zarr/_loaded/<year>.json (the load
+record). A year interrupted mid-load has no record and is reloaded from bronze; the write is
+idempotent.
+
+Azure Blob serves no suffix byte ranges, and adlfs passes them through, so the shards keep
+their chunk index at the START (`index_location="start"`); with the zarr default (end) every
+partial shard read from blob fails with "Required Content-Range response header is missing".
+
+Run it through run_glofas_mirror.py at the repo root, in the `glofas` uv environment. Meant
+to run in Azure: from a laptop the uploads crawl.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as dt
+import io
+import json
+import logging
+import resource
+import sys
+import time
+
+import netCDF4
+import numpy as np
+import pandas as pd
+import requests
+import zarr
+from zarr.codecs import BloscCodec
+
+from .ewds import Ewds, ewds_key, reanalysis_request
+from .storage import AzureStorage, LocalStorage
+
+log = logging.getLogger(__name__)
+
+# The time array counts days from here for every version: readers rely on it.
+EPOCH = pd.Timestamp("1979-01-01")
+GRID_SHAPE = (3000, 7200)  # 0.05 degree rows x columns
+SHARD_CELLS, CHUNK_CELLS, CHUNK_DAYS = 4096, 64, 1826
+# The EWDS netCDF chunk height (the same in v4 and v5 files): one band read is one row of its chunks
+BAND_ROWS = 231
+# Requests made for one year before the run stops and asks for a person
+MAX_ATTEMPTS = 3
+# PCRaster local drain direction codes -> (drow towards north, dcol towards east); 5 = pit/outlet
+LDD = {
+    1: (-1, -1),
+    2: (-1, 0),
+    3: (-1, 1),
+    4: (0, -1),
+    6: (0, 1),
+    7: (1, -1),
+    8: (1, 0),
+    9: (1, 1),
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class Version:
+    """What differs between GloFAS versions. Everything else in this module is shared."""
+
+    name: str  # the folder name and what readers pass: "v4", "v5"
+    system_version: str  # the EWDS request value
+    static_url: str  # where ECMWF publishes the two static maps
+    uparea_file: str
+    ldd_file: str
+    time_start: pd.Timestamp  # first EWDS stamp on the store's time axis
+    time_end: pd.Timestamp  # last one
+    grid_shape: tuple[int, int] = GRID_SHAPE
+
+    @property
+    def prefix(self) -> str:
+        return f"glofas/{self.name}/reanalysis"
+
+    @property
+    def first_year(self) -> int:
+        return self.time_start.year
+
+    @property
+    def last_year(self) -> int:
+        # the file of year Y ends with the stamp of 1 January Y+1
+        return self.time_end.year - 1
+
+    def bronze(self, year: int) -> str:
+        return f"bronze/glofas_{self.name}_consolidated_{year}.nc"
+
+
+VERSIONS = {
+    # The v4 store exists on the dev blob with this axis; `init` refuses to touch a
+    # store of another shape, so these dates cannot be changed without a rebuild.
+    "v4": Version(
+        name="v4",
+        system_version="version_4_0",
+        static_url="https://confluence.ecmwf.int/download/attachments/242067380/",
+        uparea_file="uparea_glofas_v4_0.nc",
+        ldd_file="ldd_glofas_v4_0.nc",
+        time_start=pd.Timestamp("1979-01-02"),
+        time_end=pd.Timestamp("2026-01-01"),
+    ),
+    # v5 starts on 1 January 1980, so its first stamp is 2 January 1980. The axis runs
+    # past the present on purpose: unloaded days cost nothing to store, the load
+    # records say which days hold data, and new years then load without a rebuild.
+    "v5": Version(
+        name="v5",
+        system_version="version_5_0",
+        # ECMWF serves this host over plain http only (its certificate names another host)
+        static_url="http://cemsdata.data.compute.cci2.ecmwf.int/ancillary/glofas/",
+        uparea_file="uparea_5.0.nc",
+        ldd_file="ldd_5.0.nc",
+        time_start=pd.Timestamp("1980-01-02"),
+        time_end=pd.Timestamp("2031-01-01"),
+    ),
+}
+
+
+def _rss_gb() -> float:
+    rss = resource.getrusage(
+        resource.RUSAGE_SELF
+    ).ru_maxrss  # bytes on macOS, kilobytes on Linux
+    return rss / 1e9 if sys.platform == "darwin" else rss / 1e6
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def check_years(version: Version, years: list[int]) -> None:
+    """Refuse years the store has no room for, before anything is requested."""
+    outside = [y for y in years if not version.first_year <= y <= version.last_year]
+    if outside:
+        raise ValueError(
+            f"GloFAS {version.name}: years {outside} are outside the store's time axis "
+            f"({version.first_year} to {version.last_year})"
+        )
+
+
+# ---------------------------------------------------------------- static: aux files + cell index
+def _only_variable(nc: netCDF4.Dataset, ndim: int, what: str) -> str:
+    names = [v for v in nc.variables if nc[v].ndim == ndim]
+    if len(names) != 1:
+        raise ValueError(
+            f"{what}: expected one {ndim}-D variable, found {names or 'none'}"
+        )
+    return names[0]
+
+
+def _axis(nc: netCDF4.Dataset, short: str, long: str) -> np.ndarray:
+    name = short if short in nc.variables else long
+    return np.asarray(nc[name][:], dtype="float64")
+
+
+def build_cell_index(
+    area: np.ndarray, ldd: np.ndarray, lat: np.ndarray, lon: np.ndarray
+) -> pd.DataFrame:
+    """One row per land cell, in row-major order, with the cell each one drains into.
+
+    area: upstream area in m2, NaN off land. ldd: PCRaster drain-direction codes, 0 off land.
+    """
+    if ldd.shape != area.shape or area.shape != (len(lat), len(lon)):
+        raise ValueError(
+            f"grid shapes differ: uparea {area.shape}, ldd {ldd.shape}, "
+            f"lat {len(lat)}, lon {len(lon)}"
+        )
+    land = np.isfinite(area)
+    if not land[ldd > 0].all() or (ldd[land] == 0).any():
+        raise ValueError(
+            "land mask differs between the upstream-area and drain-direction files"
+        )
+    rows, cols = np.nonzero(land)  # row-major order
+    n = len(rows)
+    cell_of = np.full(area.shape, -1, dtype="int64")
+    cell_of[rows, cols] = np.arange(n)
+    north = -1 if lat[0] > lat[-1] else 1  # row step that moves north
+    down = np.full(n, -1, dtype="int64")
+    codes = ldd[rows, cols]
+    unknown = sorted(set(np.unique(codes).tolist()) - set(LDD) - {5})
+    if unknown:
+        raise ValueError(f"unknown drain-direction codes on land: {unknown}")
+    for code, (dr, dc) in LDD.items():
+        m = codes == code
+        r2, c2 = rows[m] + dr * north, cols[m] + dc
+        ok = (r2 >= 0) & (r2 < area.shape[0]) & (c2 >= 0) & (c2 < area.shape[1])
+        d = np.full(m.sum(), -1, dtype="int64")
+        d[ok] = cell_of[r2[ok], c2[ok]]
+        down[m] = d
+    return pd.DataFrame(
+        {
+            "cell": np.arange(n, dtype="int64"),
+            "row": rows.astype("int32"),
+            "col": cols.astype("int32"),
+            "lat": lat[rows],
+            "lon": lon[cols],
+            "uparea_km2": (area[rows, cols] / 1e6).astype("float32"),
+            "downstream_cell": down,
+            "ldd": codes,
+        }
+    )
+
+
+def cmd_static(storage, version: Version) -> None:
+    """ECMWF's static maps -> storage, then cells.parquet from them. Skips what is there."""
+    for f in (version.uparea_file, version.ldd_file):
+        if storage.size(f"static/{f}"):
+            log.info(f"static/{f} already in {storage.description}")
+            continue
+        with requests.get(version.static_url + f, stream=True, timeout=600) as r:
+            r.raise_for_status()
+            n = storage.upload_stream(
+                f"static/{f}",
+                r.iter_content(chunk_size=2**20),
+                int(r.headers.get("Content-Length", 0)) or None,
+            )
+        log.info(f"static/{f}: {n / 1e6:.0f} MB stored")
+    if storage.size("cells.parquet"):
+        # never rebuilt: a store may already be laid out on this index
+        log.info("cells.parquet already there; not rebuilt")
+        return
+    with storage.on_disk(f"static/{version.uparea_file}") as up_path, storage.on_disk(
+        f"static/{version.ldd_file}"
+    ) as ld_path:
+        up, ld = netCDF4.Dataset(up_path), netCDF4.Dataset(ld_path)
+        area = np.ma.filled(
+            up[_only_variable(up, 2, version.uparea_file)][:], np.nan
+        ).astype("float64")
+        ldd = np.ma.filled(ld[_only_variable(ld, 2, version.ldd_file)][:], 0).astype(
+            "int16"
+        )
+        lat, lon = _axis(up, "lat", "latitude"), _axis(up, "lon", "longitude")
+        up.close()
+        ld.close()
+    if area.shape != version.grid_shape:
+        raise ValueError(
+            f"unexpected upstream-area grid {area.shape}, expected {version.grid_shape}"
+        )
+    idx = build_cell_index(area, ldd, lat, lon)
+    buf = io.BytesIO()
+    idx.to_parquet(buf, index=False)
+    storage.write_bytes("cells.parquet", buf.getvalue())
+    log.info(
+        f"cells.parquet: {len(idx):,} land cells, lat {lat[0]}..{lat[-1]} ({len(lat)}), "
+        f"lon {lon[0]}..{lon[-1]} ({len(lon)}), downstream resolved for "
+        f"{(idx.downstream_cell >= 0).sum():,}, pits/outlets {(idx.ldd == 5).sum():,}"
+    )
+
+
+def load_index(storage) -> pd.DataFrame:
+    if not storage.size("cells.parquet"):
+        raise FileNotFoundError(
+            f"no cells.parquet in {storage.description}: run `static` first"
+        )
+    return pd.read_parquet(io.BytesIO(storage.read_bytes("cells.parquet")))
+
+
+# ---------------------------------------------------------------- init: the empty store
+def cmd_init(storage, version: Version) -> None:
+    """Create the empty store. A store of the expected shape is left alone; any other is an error."""
+    idx = load_index(storage)
+    n = len(idx)
+    times = pd.date_range(version.time_start, version.time_end, freq="D")
+    store = storage.zarr_store()
+    try:
+        existing = zarr.open_group(store, mode="r")
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        if existing["q"].shape == (n, len(times)):
+            log.info(
+                f"q.zarr already exists with q {existing['q'].shape}, nothing to do"
+            )
+            return
+        raise RuntimeError(
+            f"q.zarr exists with shape {existing['q'].shape}, expected {(n, len(times))}. "
+            "Refusing to touch it"
+        )
+    root = zarr.open_group(store, mode="w-")  # refuses to overwrite an existing store
+    q = root.create_array(
+        "q",
+        shape=(n, len(times)),
+        shards={"shape": (SHARD_CELLS, CHUNK_DAYS), "index_location": "start"},
+        chunks=(CHUNK_CELLS, CHUNK_DAYS),
+        dtype="float32",
+        fill_value=np.nan,
+        compressors=BloscCodec(cname="zstd", clevel=3, shuffle="shuffle"),
+        dimension_names=("cell", "time"),
+    )
+    q.attrs.update(
+        {
+            "long_name": f"GloFAS {version.name} consolidated reanalysis, mean river "
+            "discharge in the 24 h window ending at time",
+            "units": "m3 s-1",
+            "source": f"EWDS cems-glofas-historical, system_version {version.system_version}, "
+            "hydrological_model lisflood, product_type consolidated, timespan time_mean",
+            "time_convention": "end of window: the value at T is the mean over [T-1d, T], "
+            "as EWDS stamps it; a year's file runs 2 Jan to 1 Jan",
+            "cell_order": "row-major over the 0.05 degree grid, land cells only "
+            "(uparea finite); see cells.parquet",
+            "years_loaded": {},
+        }
+    )
+    root.create_array(
+        "time",
+        data=((times - EPOCH).days).values.astype("int32"),
+        dimension_names=("time",),
+    ).attrs.update(
+        {"units": f"days since {EPOCH.date()}", "calendar": "proleptic_gregorian"}
+    )
+    root.create_array(
+        "lat",
+        data=idx.lat.values.astype("float64"),
+        dimension_names=("cell",),
+        chunks=(2**20,),
+    )
+    root.create_array(
+        "lon",
+        data=idx.lon.values.astype("float64"),
+        dimension_names=("cell",),
+        chunks=(2**20,),
+    )
+    root.create_array(
+        "uparea_km2",
+        data=idx.uparea_km2.values,
+        dimension_names=("cell",),
+        chunks=(2**20,),
+    )
+    log.info(
+        f"q.zarr created: q {q.shape}, shards {q.shards}, chunks {q.chunks}, "
+        f"time {times[0].date()}..{times[-1].date()}"
+    )
+
+
+# ---------------------------------------------------------------- fetch: EWDS -> bronze
+def _jobs(storage) -> dict:
+    if not storage.size("bronze/_jobs.json"):
+        return {}
+    return json.loads(storage.read_bytes("bronze/_jobs.json"))
+
+
+def _save_jobs(storage, jobs: dict) -> None:
+    storage.write_bytes("bronze/_jobs.json", json.dumps(jobs, indent=1).encode())
+
+
+def _ledger_entry(jobs: dict, year: int) -> dict | None:
+    """Ledger rows are {request_id, submitted, attempts}; rows written by the first version were bare ids."""
+    e = jobs.get(str(year))
+    if e is None:
+        return None
+    if isinstance(e, str):
+        e = {"request_id": e, "submitted": None, "attempts": 1}
+        jobs[str(year)] = e
+    return e
+
+
+def _submit(ewds, storage, version: Version, jobs: dict, year: int, why: str) -> dict:
+    """Queue a request for the year and write it to the ledger before anything else happens.
+
+    Stops at MAX_ATTEMPTS requests for one year, whatever the reason for asking again: every
+    request holds a place in the key's queue.
+    """
+    prev = _ledger_entry(jobs, year)
+    if prev and prev["attempts"] >= MAX_ATTEMPTS:
+        raise RuntimeError(
+            f"{year}: not requesting again ({why}): {prev['attempts']} requests have "
+            f"already been made for this year, the last one {prev['request_id']}. Look at "
+            "it on the EWDS site, then remove the year from bronze/_jobs.json to start over."
+        )
+    request_id = ewds.submit(reanalysis_request(version.system_version, year))
+    jobs[str(year)] = {
+        "request_id": request_id,
+        "submitted": _now().isoformat(timespec="seconds"),
+        "attempts": (prev["attempts"] + 1) if prev else 1,
+    }
+    _save_jobs(storage, jobs)
+    log.info(f"{year}: EWDS request {request_id} ({why})")
+    return jobs[str(year)]
+
+
+def _in_bronze(storage, version: Version, year: int) -> bool:
+    """A year counts as in bronze only with bytes behind it: clearing stale blocks before a
+    staged upload leaves a zero-byte blob if the download then breaks before the commit.
+    """
+    return bool(storage.size(version.bronze(year)))
+
+
+def _stream_to_bronze(
+    storage,
+    version: Version,
+    year: int,
+    href: str,
+    attempts: int = 4,
+    wait_s: int = 60,
+) -> int:
+    """EWDS drops long downloads now and then, so a broken stream is restarted from
+    scratch, the partial upload of the failed try discarded. The last failure raises."""
+    for i in range(1, attempts + 1):
+        try:
+            with requests.get(href, stream=True, timeout=3600) as r:
+                r.raise_for_status()
+                return storage.upload_stream(
+                    version.bronze(year),
+                    r.iter_content(chunk_size=2**20),
+                    int(r.headers.get("Content-Length", 0)) or None,
+                )
+        except (
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ConnectionError,
+        ) as e:
+            if i == attempts:
+                raise OSError(
+                    f"{year}: download from EWDS broke {attempts} times"
+                ) from e
+            log.warning(
+                f"{year}: download broke on try {i} ({str(e)[:120]}), retrying in {wait_s} s"
+            )
+            time.sleep(wait_s)
+    raise AssertionError("unreachable")
+
+
+def cmd_run(
+    storage,
+    version: Version,
+    years: list[int],
+    poll_s: int = 60,
+    href: str | None = None,
+    do_load: bool = True,
+    ewds_timeout_h: float = 6.0,
+    allow_short_last: bool = False,
+    max_queued: int = 2,
+    ewds=None,
+) -> None:
+    """One pass per year, every step skipped when its ledger says it is done, so a stopped or
+    frozen run is simply started again with the same years:
+
+    1. loaded?    q.zarr/_loaded/<year>.json exists  -> nothing to do
+    2. in bronze? the year's file is there           -> go to 4
+    3. EWDS:      request id in bronze/_jobs.json; poll it. A failed request, an id this key
+                  cannot see, or one older than ewds_timeout_h is requested again, the last
+                  after dismissing the old request. MAX_ATTEMPTS requests per year, then the
+                  run stops. On success the result is streamed straight into bronze.
+    4. load:      bronze -> q.zarr by latitude band, then the record is written
+
+    At most `max_queued` requests are kept at EWDS at a time, and the next year is requested
+    when one comes back. EWDS runs one request per key at a time, so two keeps it busy while
+    a finished year is loaded, and anyone else using the same key waits behind two requests
+    at most, not behind the whole backfill. `href` streams a result link EWDS already holds
+    (one year). `ewds` is the client to use; by default one is made from the key in the
+    environment.
+    """
+    check_years(version, years)
+    if max_queued < 1:
+        raise ValueError(f"max_queued must be at least 1, got {max_queued}")
+    # the one year that may end early is fixed here: years are loaded one at a time below
+    short_year = max(years) if allow_short_last else None
+    loaded = loaded_years(storage) if do_load else {}
+    todo = [y for y in years if str(y) not in loaded]
+    for y in years:
+        if y not in todo:
+            log.info(f"{y}: already loaded, skipping")
+    if href:
+        if len(todo) != 1:
+            raise ValueError("--href takes exactly one year that is not yet loaded")
+        if _in_bronze(storage, version, todo[0]):
+            log.info(f"{todo[0]}: already in bronze")
+        else:
+            n = _stream_to_bronze(storage, version, todo[0], href)
+            log.info(
+                f"{todo[0]}: {n / 1e9:.2f} GB streamed from the given link to bronze"
+            )
+        if do_load:
+            cmd_load(storage, version, todo, short_year=short_year)
+        return
+    need = [y for y in todo if not _in_bronze(storage, version, y)]
+    for y in todo:
+        if y not in need:
+            log.info(f"{y}: already in bronze")
+    pending: dict[int, dict] = {}  # requested, not yet in bronze
+    waiting: list[int] = []  # not requested yet
+    jobs: dict = {}
+    if need:
+        if ewds is None:
+            ewds = Ewds(ewds_key())
+        jobs = _jobs(storage)
+        for y in need:
+            # a year with a request in the ledger is already at EWDS: it is polled, not counted
+            # against max_queued, so an interrupted run picks up exactly where it stopped
+            entry = _ledger_entry(jobs, y)
+            if entry:
+                pending[y] = entry
+            else:
+                waiting.append(y)
+        _save_jobs(storage, jobs)
+    while todo:
+        while waiting and len(pending) < max_queued:
+            y = waiting.pop(0)
+            pending[y] = _submit(ewds, storage, version, jobs, y, "new")
+        progressed = False
+        for y in list(todo):
+            if y in waiting:
+                continue
+            if y in pending:
+                e = pending[y]
+                job = ewds.job(e["request_id"])
+                if job is None:
+                    pending[y] = _submit(
+                        ewds,
+                        storage,
+                        version,
+                        jobs,
+                        y,
+                        f"request {e['request_id']} in the ledger is not visible to this key",
+                    )
+                    continue
+                status = job.get("status")
+                age_h = (
+                    (_now() - dt.datetime.fromisoformat(e["submitted"])).total_seconds()
+                    / 3600
+                    if e.get("submitted")
+                    else 0.0
+                )
+                if status == "successful":
+                    n = _stream_to_bronze(
+                        storage, version, y, ewds.result_href(e["request_id"])
+                    )
+                    log.info(
+                        f"{y}: {n / 1e9:.2f} GB streamed to bronze at {_now():%H:%MZ}"
+                    )
+                    del pending[y]
+                    progressed = True
+                elif status in ("failed", "dismissed", "rejected"):
+                    pending[y] = _submit(
+                        ewds,
+                        storage,
+                        version,
+                        jobs,
+                        y,
+                        f"request {e['request_id']} {status}: {str(job.get('metadata', ''))[:300]}",
+                    )
+                    continue
+                elif age_h > ewds_timeout_h:
+                    # dismissed first: left in the queue it would still run, for nobody,
+                    # ahead of the new request and of everyone else on the key
+                    ewds.dismiss(e["request_id"])
+                    pending[y] = _submit(
+                        ewds,
+                        storage,
+                        version,
+                        jobs,
+                        y,
+                        f"request {e['request_id']} still {status} after {age_h:.1f} h, dismissed",
+                    )
+                    continue
+                else:
+                    continue
+            if y not in pending and _in_bronze(storage, version, y):
+                if do_load:
+                    cmd_load(storage, version, [y], short_year=short_year)
+                todo.remove(y)
+                progressed = True
+        if todo and not progressed:
+            log.info(
+                f"{sorted(pending)} at EWDS, {len(waiting)} more to request, at {_now():%H:%MZ}"
+            )
+            time.sleep(poll_s)
+
+
+def status_rows(storage, version: Version, years: list[int]) -> list[dict]:
+    """The registry: per year, the EWDS request, the bronze file and the load record."""
+    jobs, loaded = _jobs(storage), loaded_years(storage)
+    sizes = storage.list_sizes("bronze")
+    rows = []
+    for y in years:
+        e = _ledger_entry(jobs, y) or {}
+        size = sizes.get(version.bronze(y).rsplit("/", 1)[1])
+        rec = loaded.get(str(y), {})
+        rows.append(
+            {
+                "year": y,
+                "ewds_request": e.get("request_id", "-"),
+                "attempts": e.get("attempts", 0),
+                "bronze_gb": round(size / 1e9, 2) if size else 0.0,
+                "loaded_at": rec.get("loaded_at", "-"),
+                "days": rec.get("days", "-"),
+                "complete": rec.get("complete", "-"),
+                "load_s": rec.get("seconds", "-"),
+                "peak_gb": rec.get("peak_rss_gb", "-"),
+            }
+        )
+    return rows
+
+
+def cmd_status(storage, version: Version, years: list[int]) -> None:
+    lines = [
+        f"{'year':>5} {'ewds request':38} {'att':>3} {'bronze GB':>9} {'loaded at':26} "
+        f"{'days':>4} {'complete':>8} {'load s':>6} {'peak GB':>7}"
+    ]
+    for r in status_rows(storage, version, years):
+        lines.append(
+            f"{r['year']:>5} {r['ewds_request']:38} {r['attempts']:>3} {r['bronze_gb']:>9.2f} "
+            f"{r['loaded_at']:26} {r['days']!s:>4} {r['complete']!s:>8} {r['load_s']!s:>6} "
+            f"{r['peak_gb']!s:>7}"
+        )
+    log.info(
+        f"GloFAS {version.name} mirror in {storage.description}\n" + "\n".join(lines)
+    )
+
+
+# ---------------------------------------------------------------- load: bronze -> zarr
+def loaded_years(storage) -> dict:
+    """The ledger of loaded years: one record per year under q.zarr/_loaded/, written after
+    the year's last band. One object per year, so loads of different years cannot overwrite
+    each other's record; the array attribute `years_loaded` is derived from these."""
+    return {
+        name.removesuffix(".json"): json.loads(
+            storage.read_bytes(f"q.zarr/_loaded/{name}")
+        )
+        for name in storage.list_sizes("q.zarr/_loaded")
+        if name.endswith(".json")
+    }
+
+
+def check_stamps(times: pd.DatetimeIndex, year: int, may_end_early: bool) -> bool:
+    """Check a year's time stamps and say whether the year is complete.
+
+    A year's file must hold consecutive days from 2 January to 1 January of the next year.
+    With may_end_early it may stop before that; the caller records it as incomplete.
+    """
+    days = (times - EPOCH).days.values
+    if not np.array_equal(days, np.arange(days[0], days[0] + len(days))):
+        raise ValueError(f"{year}: file days are not consecutive")
+    end = pd.Timestamp(year + 1, 1, 1)
+    complete = times[-1] == end
+    ends_early = times[-1] < end
+    if times[0] != pd.Timestamp(year, 1, 2) or not (
+        complete or (may_end_early and ends_early)
+    ):
+        hint = (
+            ""
+            if may_end_early or not ends_early
+            else "; the product may end here: --allow-short-last-year accepts a last "
+            "year that stops early"
+        )
+        raise ValueError(
+            f"{year}: expected stamps {year}-01-02 .. {year + 1}-01-01, got "
+            f"{times[0].date()} .. {times[-1].date()}{hint}"
+        )
+    return bool(complete)
+
+
+def load_year_file(
+    nc_path,
+    year: int,
+    q,
+    time_axis: np.ndarray,
+    idx: pd.DataFrame,
+    may_end_early: bool = False,
+    grid_shape: tuple[int, int] = GRID_SHAPE,
+    band_rows: int = BAND_ROWS,
+) -> dict:
+    """Write one year's EWDS file into `q` by latitude band and return its load record.
+
+    Everything about the file is checked before its first band is written; the land mask is
+    checked band by band, each before that band is written.
+    """
+    t_wall = time.time()
+    n_rows, n_cols = grid_shape
+    rows, cols = idx.row.values, idx.col.values
+    row_start = np.searchsorted(
+        rows, np.arange(0, n_rows + 1)
+    )  # first cell of each grid row
+    nc = netCDF4.Dataset(nc_path, mode="r")
+    try:
+        v = nc[_only_variable(nc, 3, f"{year} file")]
+        tv = nc[v.dimensions[0]]
+        times = pd.to_datetime(
+            [
+                t.isoformat()
+                for t in netCDF4.num2date(
+                    tv[:], tv.units, only_use_cftime_datetimes=False
+                )
+            ]
+        )
+        complete = check_stamps(times, year, may_end_early)
+        if not complete:
+            log.info(
+                f"{year}: file ends at {times[-1].date()}, {len(times)} days. Accepted as "
+                "the product's last year (incomplete, to be requested again when the "
+                "product extends)"
+            )
+        t0 = int((times[0] - EPOCH).days - time_axis[0])
+        if t0 < 0 or t0 + len(times) > len(time_axis):
+            raise ValueError(f"{year}: days fall outside the store's time axis")
+        flat = np.asarray(nc[v.dimensions[1]][:], dtype="float64")
+        flon = np.asarray(nc[v.dimensions[2]][:], dtype="float64")
+        if v.shape[1:] != grid_shape or (len(flat), len(flon)) != grid_shape:
+            raise ValueError(
+                f"{year}: grid {v.shape[1:]}, axes {len(flat)} x {len(flon)}, "
+                f"expected {grid_shape}"
+            )
+        # every land cell's coordinates in the file must equal the index's (grid and
+        # orientation); some latitude rows hold no land, so the axes themselves are not compared
+        if not (
+            np.allclose(flat[rows], idx.lat.values, atol=1e-9)
+            and np.allclose(flon[cols], idx.lon.values, atol=1e-9)
+        ):
+            raise ValueError(
+                f"{year}: file coordinates differ from the index coordinates at the land cells"
+            )
+        v.set_auto_mask(False)
+        for r0 in range(0, n_rows, band_rows):
+            r1 = min(r0 + band_rows, n_rows)
+            c0, c1 = int(row_start[r0]), int(row_start[r1])
+            block = np.asarray(v[:, r0:r1, :], dtype="float32")  # (T, rows, columns)
+            fin = np.isfinite(block)
+            band_land = np.zeros((r1 - r0, n_cols), dtype=bool)
+            band_land[rows[c0:c1] - r0, cols[c0:c1]] = True
+            nan_on_land = int((~fin[:, band_land]).sum())
+            finite_off_land = int(fin[:, ~band_land].sum())
+            if nan_on_land or finite_off_land:
+                raise ValueError(
+                    f"{year} rows {r0}-{r1}: discharge NaN mask differs from the land mask "
+                    f"(NaN on land {nan_on_land}, finite off land {finite_off_land}). "
+                    "This band and the ones after it were not written, and the year has "
+                    "no load record"
+                )
+            if c1 > c0:
+                # index the (rows, cols, T) view so the (cells, T) result is one copy, not two
+                q[c0:c1, t0 : t0 + len(times)] = block.transpose(1, 2, 0)[band_land]
+            log.info(
+                f"  {year} rows {r0:4d}-{r1:4d}: cells {c0:,}-{c1:,} written, rss {_rss_gb():.1f} GB"
+            )
+            del block, fin
+    finally:
+        nc.close()
+    return {
+        "days": len(times),
+        "first": str(times[0].date()),
+        "last": str(times[-1].date()),
+        "complete": complete,
+        # a year only gets a record when both counts are zero; kept so the record says so
+        "nan_on_land": 0,
+        "finite_off_land": 0,
+        "coords_equal_index": True,
+        "seconds": round(time.time() - t_wall),
+        "peak_rss_gb": round(_rss_gb(), 2),
+        "loaded_at": _now().isoformat(timespec="seconds"),
+    }
+
+
+def cmd_load(
+    storage, version: Version, years: list[int], short_year: int | None = None
+) -> None:
+    """Load years from bronze into the store. `short_year` is the one year allowed to end early."""
+    check_years(version, years)
+    idx = load_index(storage)
+    root = zarr.open_group(storage.zarr_store(), mode="r+")
+    q = root["q"]
+    time_axis = root["time"][:]
+    if not np.array_equal(
+        time_axis, np.arange(time_axis[0], time_axis[0] + len(time_axis))
+    ):
+        raise RuntimeError("store time axis is not consecutive days")
+    for y in years:
+        loaded = loaded_years(storage)
+        if str(y) in loaded:
+            log.info(f"{y}: already loaded ({loaded[str(y)]['loaded_at']}), skipping")
+            continue
+        # from local disk, not memory: the yearly file held in RAM for the whole load,
+        # beside the Spark driver, was most of what hung a 14 GB node
+        with storage.on_disk(version.bronze(y)) as nc_path:
+            rec = load_year_file(
+                nc_path,
+                y,
+                q,
+                time_axis,
+                idx,
+                may_end_early=(y == short_year),
+                grid_shape=version.grid_shape,
+            )
+        storage.write_bytes(
+            f"q.zarr/_loaded/{y}.json", json.dumps(rec, indent=1).encode()
+        )
+        # derived from the records, never hand-merged
+        q.attrs["years_loaded"] = loaded_years(storage)
+        log.info(f"{y}: loaded in {rec['seconds']} s, peak rss {rec['peak_rss_gb']} GB")
+
+
+# ---------------------------------------------------------------- command line
+def _flag(value: str) -> bool:
+    """true/false as text, so a Databricks job parameter can carry it."""
+    if value.lower() in ("true", "yes", "1"):
+        return True
+    if value.lower() in ("false", "no", "0"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected true or false, got {value!r}")
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Mirror the GloFAS consolidated reanalysis from EWDS as one (cell, time) Zarr."
+    )
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--version",
+        required=True,
+        choices=sorted(VERSIONS),
+        help="GloFAS version. No default: v4 and v5 are different stores.",
+    )
+    common.add_argument(
+        "--mode",
+        choices=["local", "dev", "prod"],
+        default="local",
+        help="Where the mirror is kept: a local folder (default), or the dev or prod blob",
+    )
+    common.add_argument(
+        "--local-dir",
+        default="test_local",
+        help="Folder used by --mode local (default: test_local)",
+    )
+    common.add_argument(
+        "--log-level",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        default="INFO",
+    )
+    years = argparse.ArgumentParser(add_help=False)
+    years.add_argument("--start-year", type=int, required=True)
+    years.add_argument(
+        "--end-year", type=int, required=True, help="Last year, included"
+    )
+    short = argparse.ArgumentParser(add_help=False)
+    short.add_argument(
+        "--allow-short-last-year",
+        nargs="?",
+        const=True,
+        default=False,
+        type=_flag,
+        help="Accept an end year whose file stops before the 1 January stamp (the "
+        "product's last year); recorded as incomplete in its load record",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser(
+        "static",
+        parents=[common],
+        help="ECMWF static maps -> storage; build cells.parquet",
+    )
+    sub.add_parser(
+        "init", parents=[common], help="create the empty store; no-op if present"
+    )
+    fetch = sub.add_parser(
+        "fetch",
+        parents=[common, years],
+        help="request from EWDS and stream to bronze, without loading",
+    )
+    sub.add_parser(
+        "load", parents=[common, years, short], help="bronze -> store, for a rebuild"
+    )
+    run = sub.add_parser(
+        "run",
+        parents=[common, years, short],
+        help="the pipeline: request, stream to bronze, load, record; rerun to resume",
+    )
+    for sp in (fetch, run):
+        sp.add_argument(
+            "--href",
+            help="stream a result link EWDS already holds (one year) and request nothing",
+        )
+        sp.add_argument(
+            "--poll", type=int, default=60, help="seconds between EWDS status polls"
+        )
+        sp.add_argument(
+            "--max-queued",
+            type=int,
+            default=2,
+            help="requests kept at EWDS at a time; others on the same key wait behind these",
+        )
+        sp.add_argument(
+            "--ewds-timeout-h",
+            type=float,
+            default=6.0,
+            help="dismiss a request older than this and make it again",
+        )
+    sub.add_parser(
+        "status",
+        parents=[common, years],
+        help="per year: EWDS request, bronze file, load record",
+    )
+    return p
+
+
+def main(argv=None) -> int:
+    a = _parser().parse_args(argv)
+    logging.basicConfig(
+        level=a.log_level,
+        format="%(asctime)s %(levelname)s %(message)s",
+        stream=sys.stdout,
+        force=True,
+    )
+    # the Azure SDK logs every request and response at INFO
+    logging.getLogger("azure").setLevel(logging.WARNING)
+    version = VERSIONS[a.version]
+    if a.mode == "local":
+        storage = LocalStorage(a.local_dir, version.prefix)
+    else:
+        storage = AzureStorage(a.mode, version.prefix)
+    years = []
+    if hasattr(a, "start_year"):
+        if a.start_year > a.end_year:
+            raise ValueError(
+                f"--start-year {a.start_year} is after --end-year {a.end_year}"
+            )
+        years = list(range(a.start_year, a.end_year + 1))
+    if a.cmd == "static":
+        cmd_static(storage, version)
+    elif a.cmd == "init":
+        cmd_init(storage, version)
+    elif a.cmd == "fetch":
+        cmd_run(
+            storage,
+            version,
+            years,
+            poll_s=a.poll,
+            href=a.href,
+            do_load=False,
+            ewds_timeout_h=a.ewds_timeout_h,
+            max_queued=a.max_queued,
+        )
+    elif a.cmd == "load":
+        cmd_load(
+            storage,
+            version,
+            years,
+            short_year=max(years) if a.allow_short_last_year else None,
+        )
+    elif a.cmd == "run":
+        cmd_run(
+            storage,
+            version,
+            years,
+            poll_s=a.poll,
+            href=a.href,
+            ewds_timeout_h=a.ewds_timeout_h,
+            allow_short_last=a.allow_short_last_year,
+            max_queued=a.max_queued,
+        )
+    elif a.cmd == "status":
+        cmd_status(storage, version, years)
+    return 0
