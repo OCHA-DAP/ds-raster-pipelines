@@ -5,6 +5,8 @@ date: 2026-12-01
 
 # Backfill SEAS5 2m temperature from MARS, stored outside the `seas5/` prefix
 
+> **Partly superseded by [ADR 0003](0003-seas5-temperature-from-the-real-time-delivery-from-2027.md).** Issues from January 2027 come from the real-time delivery. MARS remains the source for 1981 to 2026, and the `seas5-t2m/` prefix is unchanged.
+
 ## Context and Problem Statement
 
 The SEAS5 pipeline only produces precipitation. Its history (1981-2023) came from the ECMWF MARS archive and its real-time issues come from a monthly ECMWF delivery that contains precipitation only. We want 2 metre temperature on the same 0.4 degree grid, for drought work: the team's drought-indicator analysis found growing-season temperature closely tied to harvest outcomes and flagged a test of seasonal temperature forecasts as worth doing. That use needs monthly mean temperature, so the monthly means of daily maximum and minimum temperature that MARS also holds are left out. Where should it come from, and where should it be stored?

@@ -56,6 +56,11 @@ resources:
       # once the month it covers has ended, so the latest issues come back
       # incomplete; rerun the recent years to pick up newly released
       # lead-times. The run log lists what was held back.
+      #
+      # Years up to 2026 only. Issues from 2027 come from the real-time
+      # delivery through the Run SEAS5 job (docs/decisions/0003), and the
+      # pipeline refuses them here. Both jobs write the temperature arrays of
+      # the member store, so do not run this one while Run SEAS5 is running.
       max_concurrent_runs: 1
 
       # Failures go to the team's pipeline-status Slack channel, the same

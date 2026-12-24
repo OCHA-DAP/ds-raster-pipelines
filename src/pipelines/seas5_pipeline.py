@@ -65,13 +65,6 @@ class SEAS5Pipeline(Pipeline):
         """
         if config is None:
             return None
-        if self.variable["realtime_start_year"] is not None:
-            raise ValueError(
-                f"'{self.variable['name']}' has a member store configured, but "
-                "members are only written from MARS files, and this variable also "
-                "comes from the real-time delivery. Remove `member_store` from its "
-                "config."
-            )
         # Imported here so that a variable without a member store, and the job
         # that runs it, does not need zarr installed
         from ..utils.member_store import MemberStore
@@ -144,17 +137,24 @@ class SEAS5Pipeline(Pipeline):
     def query_api(self, year, issued_month=None, fc_month=None, fc_months=None):
         if self._source(year) == "aws":
             fs = fsspec.filesystem("s3")
-            # ECMWF is moving the delivery to new file names. Until the old files
-            # stop, read the old one where the new one isn't there yet. The two
-            # hold the same precipitation (checked for the December 2026 issue).
             new = self._generate_raw_filename(year, issued_month, fc_month)
-            old = self._old_delivery_filename(issued_month, fc_month)
-            available = [
-                name for name in (new, old) if fs.exists(self._delivery_path(name))
-            ]
+            names = [new]
+            if self.variable.get("old_delivery_names", False):
+                # ECMWF is moving the delivery to new file names. Until the old
+                # files stop, read the old one where the new one isn't there
+                # yet. The two hold the same precipitation (checked for the
+                # December 2026 issue). The old files hold nothing else, so
+                # only a config that asks for them gets this.
+                names.append(self._old_delivery_filename(issued_month, fc_month))
+            available = [name for name in names if fs.exists(self._delivery_path(name))]
             if not available:
+                missing = (
+                    f"Neither {new} nor {names[1]} is"
+                    if len(names) == 2
+                    else f"{new} is not"
+                )
                 raise FileNotFoundError(
-                    f"Neither {new} nor {old} is in the real-time delivery, for the "
+                    f"{missing} in the real-time delivery, for the "
                     f"{year}-{issued_month:02} issue and valid month {fc_month:02}."
                 )
             filename = available[0]
@@ -217,10 +217,6 @@ class SEAS5Pipeline(Pipeline):
         self.save_raw_data(filename)
         return filename
 
-    def _ensemble_mean(self, ds):
-        """Takes the ensemble mean and converts to the unit the COG is stored in."""
-        return self._to_cog(ds.mean(dim="number"))
-
     def _to_cog(self, ds_mean):
         """Converts an ensemble mean to the unit and names the COG is stored in."""
         ds_mean = UNIT_CONVERSIONS[self.variable["name"]](ds_mean)
@@ -265,7 +261,15 @@ class SEAS5Pipeline(Pipeline):
 
         # Data coming from the AWS S3 bucket is structured slightly differently
         if self._source(year) == "aws":
-            ds_mean = self._ensemble_mean(ds)
+            if self.member_store is not None:
+                # The members are written too, so decode them once here for
+                # both (51 global members of one lead time are 83 MB). Only the
+                # members: `ds.load()` would also decode the file's `step`
+                # coordinate, which nothing uses and some pandas versions
+                # cannot decode.
+                ds = ds.assign({name: ds[name].variable.load()})
+            ds_file_mean = ds.mean(dim="number")
+            ds_mean = self._to_cog(ds_file_mean)
 
             # Picking up dates from file metadata and checking year
             date_issued = pd.Timestamp(ds_mean['time'].values)
@@ -279,7 +283,15 @@ class SEAS5Pipeline(Pipeline):
             ds_mean, filename = self.process_after_2024(
                 ds_mean, date_issued, date_valid
             )
-            self.save_processed_data(ds_mean, filename)
+            if self.member_store is not None:
+                # After the year check, so a file from another year never
+                # reaches the store, and before the COG, as for MARS: a failure
+                # here stops the run with no COG written
+                self._write_members(
+                    ds, ds_file_mean, date_issued, leadtime=self.metadata["leadtime"]
+                )
+            if self.write_cogs:
+                self.save_processed_data(ds_mean, filename)
 
         # This data will be coming from the MARS API
         else:
@@ -342,13 +354,21 @@ class SEAS5Pipeline(Pipeline):
                     ds_sel_month = raster_utils.round_lat_lon(ds_sel_month, "y", "x")
                     self.save_processed_data(ds_sel_month, filename)
 
-    def _write_members(self, ds_issue, ds_issue_mean, issued_date):
-        """Writes one issue's members and their mean to the member store."""
+    def _write_members(self, ds_issue, ds_issue_mean, issued_date, leadtime=None):
+        """
+        Writes one issue's members and their mean to the member store.
+
+        A MARS file holds an issue's lead times along `forecastMonth`. A delivery
+        file holds a single lead time and has no such dimension, so its lead
+        time is given as `leadtime`.
+        """
         name = self.variable["grib_name"]
-        members = ds_issue[name].transpose(
-            "forecastMonth", "number", "latitude", "longitude"
-        )
-        mean = ds_issue_mean[name].transpose("forecastMonth", "latitude", "longitude")
+        members, mean = ds_issue[name], ds_issue_mean[name]
+        if leadtime is not None:
+            members = members.expand_dims(forecastMonth=[leadtime + 1])
+            mean = mean.expand_dims(forecastMonth=[leadtime + 1])
+        members = members.transpose("forecastMonth", "number", "latitude", "longitude")
+        mean = mean.transpose("forecastMonth", "latitude", "longitude")
         numbers = members.number.values.tolist()
         if numbers != list(range(len(numbers))):
             raise ValueError(
@@ -412,6 +432,15 @@ class SEAS5Pipeline(Pipeline):
             )
         if self.start_year is None or self.end_year is None:
             raise ValueError("--start-year and --end-year are both required.")
+        realtime_start_year = self.variable["realtime_start_year"]
+        if realtime_start_year is not None and self.end_year >= realtime_start_year:
+            # Checked before any request, so an issue never comes from both sources
+            raise ValueError(
+                f"'{self.variable['name']}' issues from {realtime_start_year} come "
+                "from the real-time delivery (--update), so the MARS archive is "
+                f"only used up to {realtime_start_year - 1}. Got --end-year "
+                f"{self.end_year}."
+            )
 
         now = self._now()
         all_fc_months = list(range(1, MAX_FORECAST_MONTHS + 1))
@@ -452,6 +481,53 @@ class SEAS5Pipeline(Pipeline):
             )
         self.logger.info(f"Completed SEAS5 {self.variable['name']} MARS retrieval.")
 
+    def run_delivery_or_archive(self):
+        """
+        Runs a variable whose issues come from the real-time delivery from
+        `realtime_start_year` and from the MARS archive before.
+
+        --update reads this month's issue from the delivery. A year range goes
+        to the archive (`run_mars_archive`), which refuses the delivery's years.
+        """
+        name = self.variable["name"]
+        realtime_start_year = self.variable["realtime_start_year"]
+        if self.backfill:
+            # --backfill looks for issue dates with no COG at all. It would miss
+            # an issue MARS has only partly released, and has no way to fetch
+            # a missing one from MARS.
+            raise ValueError(
+                f"--backfill is not supported for '{name}'. Use --update for this "
+                "month's issue from the real-time delivery, or --start-year and "
+                f"--end-year for issues before {realtime_start_year} from the MARS "
+                "archive."
+            )
+        if not self.is_update:
+            self.run_mars_archive()
+            return
+        if self.start_year is not None or self.end_year is not None:
+            raise ValueError(
+                "--update takes no year range: it reads this month's issue from "
+                "the real-time delivery. Run --start-year and --end-year separately."
+            )
+
+        now = self._now()
+        if self._source(now.year) != "aws":
+            raise ValueError(
+                f"--update reads the real-time delivery, which holds '{name}' from "
+                f"the {realtime_start_year} issues. The {now.year}-{now.month:02} "
+                "issue comes from the MARS archive: use --start-year and --end-year."
+            )
+        self.logger.info(
+            f"Retrieving the SEAS5 {name} {now.year}-{now.month:02} issue from the "
+            "real-time delivery..."
+        )
+        for fc_month in leadtime_utils.leadtime_months(now.month, MAX_FORECAST_MONTHS):
+            raw_filename = self.get_raw_data(
+                year=now.year, issued_month=now.month, fc_month=fc_month
+            )
+            self.process_data(raw_filename, now.year)
+        self.logger.info(f"Completed SEAS5 {name} update.")
+
     def run_pipeline(self):
         today = datetime.today()
         cur_year = today.year
@@ -463,6 +539,12 @@ class SEAS5Pipeline(Pipeline):
         # A variable with no real-time delivery only ever comes from the archive
         if self.variable["realtime_start_year"] is None:
             self.run_mars_archive()
+            return
+
+        # Everything below is precipitation's own routing, kept for the config
+        # that asks for it
+        if not self.variable.get("legacy_routing", False):
+            self.run_delivery_or_archive()
             return
 
         if self.backfill:
