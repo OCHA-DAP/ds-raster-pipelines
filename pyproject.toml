@@ -5,7 +5,7 @@
 #
 #   uv sync --group glofas
 #   uv run --group glofas python run_glofas_mirror.py --help
-#   uv run --group glofas pytest tests_glofas
+#   uv run --group glofas python -m pytest tests_glofas
 #
 # Why a second environment: the mirror is a Zarr v3 store (it needs sharding),
 # and the rest of the repo is pinned to zarr 2 by xarray==2024.3.0. See
