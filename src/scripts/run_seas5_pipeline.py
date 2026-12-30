@@ -31,8 +31,9 @@ def parse_arguments(base_parser):
         choices=list(VARIABLE_CONFIGS),
         default="precip",
         help=(
-            "Variable to retrieve. t2m and precip-members are only retrieved from "
-            "the MARS archive."
+            "Variable to retrieve. precip-members is only retrieved from the MARS "
+            "archive. t2m comes from the real-time delivery with --update, and "
+            "from the MARS archive for a year range before 2027."
         ),
     )
     return parser.parse_args()

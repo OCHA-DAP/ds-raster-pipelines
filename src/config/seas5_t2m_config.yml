@@ -26,8 +26,10 @@ variable:
   band_name: 2m temperature
   raw_prefix: t2m
   processed_prefix: t2m
-  # No real-time delivery for this variable: every issue year comes from MARS
-  realtime_start_year: Null
+  # Issue years from this one onwards come from the real-time delivery, whose
+  # files hold 2 m temperature from the January 2027 issue. Earlier issues come
+  # from MARS. See docs/decisions/0003.
+  realtime_start_year: 2027
   # Attributes of this variable in the member store. Members are kept in the
   # unit of the GRIB, not the unit of the COG.
   member_attrs:
