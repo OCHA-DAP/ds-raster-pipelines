@@ -9,7 +9,7 @@
 #
 # Why a second environment: the mirror is a Zarr v3 store (it needs sharding),
 # and the rest of the repo is pinned to zarr 2 by xarray==2024.3.0. See
-# docs/decisions/0004-glofas-in-its-own-uv-environment.md.
+# docs/decisions/0005-glofas-in-its-own-uv-environment.md.
 [project]
 name = "ds-raster-pipelines"
 version = "0.0.0"

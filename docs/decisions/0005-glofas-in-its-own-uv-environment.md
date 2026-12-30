@@ -7,7 +7,7 @@ date: 2026-12-22
 
 ## Context and Problem Statement
 
-The GloFAS mirror (ADR 0003) is a Zarr format 3 store, because it needs sharding. This repo pins `zarr==2.18.7`, because `xarray==2024.3.0` does not support format 3, and the SEAS5 member store is written with the format 2 API. With zarr 3 installed, 14 of the repo's tests fail on that API. The mirror is a raster pipeline with a Databricks job and Copernicus downloads like the others here, so this repo is where a teammate would look for it. How does it live here without disturbing the pipelines that run every day?
+The GloFAS mirror (ADR 0004) is a Zarr format 3 store, because it needs sharding. This repo pins `zarr==2.18.7`, because `xarray==2024.3.0` does not support format 3, and the SEAS5 member store is written with the format 2 API. With zarr 3 installed, 14 of the repo's tests fail on that API. The mirror is a raster pipeline with a Databricks job and Copernicus downloads like the others here, so this repo is where a teammate would look for it. How does it live here without disturbing the pipelines that run every day?
 
 ## Considered Options
 

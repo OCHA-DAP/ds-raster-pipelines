@@ -43,7 +43,7 @@ temporarily flooded and unflooded areas from satellite remote sensing observatio
 
 <details>
 
-The [GloFAS](https://global-flood.emergency.copernicus.eu/) consolidated reanalysis gives daily mean river discharge on a 0.05 degree global grid, from 1979 (version 4) or 1980 (version 5). It is downloaded from the [Copernicus Early Warning Data Store](https://ewds.climate.copernicus.eu/datasets/cems-glofas-historical), one global file per year. Unlike the other sources it is not stored as COGs: every land cell's full daily record is kept in one Zarr store per GloFAS version, so the history at any point is a small read. See [ADR 0003](docs/decisions/0003-glofas-reanalysis-mirror.md) for the layout.
+The [GloFAS](https://global-flood.emergency.copernicus.eu/) consolidated reanalysis gives daily mean river discharge on a 0.05 degree global grid, from 1979 (version 4) or 1980 (version 5). It is downloaded from the [Copernicus Early Warning Data Store](https://ewds.climate.copernicus.eu/datasets/cems-glofas-historical), one global file per year. Unlike the other sources it is not stored as COGs: every land cell's full daily record is kept in one Zarr store per GloFAS version, so the history at any point is a small read. See [ADR 0004](docs/decisions/0004-glofas-reanalysis-mirror.md) for the layout.
 
 This pipeline has its own entry point and its own Python environment. See [GloFAS setup](#glofas-setup) below.
 
@@ -122,7 +122,7 @@ CONTAINER_RASTER='raster'
 
 ### GloFAS setup
 
-The GloFAS mirror needs Zarr 3, which the pinned environment above cannot install, so it runs in a separate environment managed by [uv](https://docs.astral.sh/uv/) ([ADR 0004](docs/decisions/0004-glofas-in-its-own-uv-environment.md)). Nothing above changes: `requirements.txt` is still what every other pipeline uses.
+The GloFAS mirror needs Zarr 3, which the pinned environment above cannot install, so it runs in a separate environment managed by [uv](https://docs.astral.sh/uv/) ([ADR 0005](docs/decisions/0005-glofas-in-its-own-uv-environment.md)). Nothing above changes: `requirements.txt` is still what every other pipeline uses.
 
 ```
 uv sync --group glofas

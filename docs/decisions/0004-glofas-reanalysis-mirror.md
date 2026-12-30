@@ -53,7 +53,7 @@ The choices inside that layout:
 * Good, because any point's full history is a sub-second read, and every project reads the same record.
 * Good, because a reader can hide the layout. One for `ocha-stratus` is in review ([ocha-stratus PR 34](https://github.com/OCHA-DAP/ocha-stratus/pull/34)); it accepts v4 only, and v5 needs to be added to its list of versions once a v5 store exists.
 * Good, because v5 reuses everything: the v5 cell index built by this code is identical to v4's, and a v5 yearly file has the same grid, variable and stamps as a v4 one (checked on 2024).
-* Bad, because the store needs Zarr format 3 for sharding, which the rest of this repo cannot install yet. See ADR 0004.
+* Bad, because the store needs Zarr format 3 for sharding, which the rest of this repo cannot install yet. See ADR 0005.
 * Bad, because a yearly append rewrites one block of shards, so two loads must not run at the same time. The job allows one run.
 * Bad, because the backfill uses the shared Copernicus key: about 46 requests of 10 minutes for v5.
 * Bad, because the v5 axis has to be extended by hand before 2031.

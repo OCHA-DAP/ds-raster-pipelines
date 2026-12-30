@@ -4,7 +4,7 @@ Why: EWDS serves the reanalysis one request at a time per key, caps a request at
 year of days, and queues for hours. The cheapest request is the whole globe for one year
 (about 2.5 GB, about 10 minutes of server time), so one request per year covers the record
 once, and this module turns those files into a store any point can be read from in one small
-fetch. Design and rejected layouts: docs/decisions/0003-glofas-reanalysis-mirror.md.
+fetch. Design and rejected layouts: docs/decisions/0004-glofas-reanalysis-mirror.md.
 
 Layout, container `global`, one folder per GloFAS version:
 

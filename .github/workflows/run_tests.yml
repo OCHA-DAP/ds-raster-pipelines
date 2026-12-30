@@ -28,7 +28,7 @@ jobs:
         python -m pytest tests/
 
   # The GloFAS mirror has its own environment (pyproject.toml and uv.lock, see
-  # docs/decisions/0004-glofas-in-its-own-uv-environment.md) and its own test
+  # docs/decisions/0005-glofas-in-its-own-uv-environment.md) and its own test
   # folder. The job above does not install it and does not run these tests.
   test-glofas:
     runs-on: ubuntu-latest
