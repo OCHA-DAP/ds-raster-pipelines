@@ -1,6 +1,6 @@
 ---
-status: proposed
-date: 2026-12-22
+status: accepted
+date: 2026-12-31
 ---
 
 # Mirror the GloFAS reanalysis as one sharded (cell, time) Zarr store per version

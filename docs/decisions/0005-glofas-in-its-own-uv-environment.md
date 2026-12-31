@@ -1,6 +1,6 @@
 ---
-status: proposed
-date: 2026-12-22
+status: accepted
+date: 2026-12-31
 ---
 
 # Run the GloFAS mirror in this repo, in its own uv environment
