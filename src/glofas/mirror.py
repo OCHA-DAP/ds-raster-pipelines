@@ -1390,8 +1390,10 @@ def main(argv=None) -> int:
         stream=sys.stdout,
         force=True,
     )
-    # the Azure SDK logs every request and response at INFO
+    # the Azure SDK logs every request and response at INFO, and on Databricks py4j logs
+    # one line a second, which buries the run's own lines
     logging.getLogger("azure").setLevel(logging.WARNING)
+    logging.getLogger("py4j").setLevel(logging.WARNING)
     version = VERSIONS[a.version]
     if a.mode == "local":
         storage = LocalStorage(a.local_dir, version.prefix)
