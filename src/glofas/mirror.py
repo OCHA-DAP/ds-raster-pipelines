@@ -63,7 +63,7 @@ import requests
 import zarr
 from zarr.codecs import BloscCodec
 
-from .ewds import Ewds, ewds_key, reanalysis_request
+from .ewds import Ewds, ewds_key, reanalysis_request, reanalysis_year
 from .storage import AzureStorage, LocalStorage
 
 log = logging.getLogger(__name__)
@@ -408,6 +408,79 @@ def _submit(ewds, storage, version: Version, jobs: dict, year: int, why: str) ->
     return jobs[str(year)]
 
 
+_DEAD = ("failed", "dismissed", "rejected")
+
+
+def _utc(stamp: str) -> dt.datetime:
+    """A time EWDS or the ledger wrote. EWDS writes UTC without saying so."""
+    t = dt.datetime.fromisoformat(stamp)
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+
+
+def _mirror_requests(active: list[dict]) -> list[dict]:
+    """Of the key's queued or running requests, the ones the mirror makes: one whole
+    year of the whole globe, of any version. Each gets `system_version` and `year`."""
+    out = []
+    for a in active:
+        found = reanalysis_year(a["request"])
+        if found:
+            out.append({**a, "system_version": found[0], "year": found[1]})
+    return out
+
+
+def _adopt_lost_requests(
+    ewds,
+    storage,
+    version: Version,
+    jobs: dict,
+    waiting: list[int],
+    pending: dict[int, dict],
+) -> None:
+    """Take up requests of this version that EWDS holds and the ledger does not.
+
+    That happens when a submit reached EWDS and its answer did not come back, or when the
+    ledger could not be written after it. A year that still needs a request gets the one
+    EWDS already holds and is not requested again. A request for a year whose ledger
+    request is alive is left alone, never dismissed: it is counted against max_queued
+    until it ends.
+    """
+    for a in _mirror_requests(ewds.active()):
+        y = a["year"]
+        if a["system_version"] != version.system_version:
+            continue
+        entry = _ledger_entry(jobs, y)
+        if entry and entry["request_id"] == a["request_id"]:
+            continue
+        if y in pending:
+            old = ewds.job(entry["request_id"])
+            if old is not None and old.get("status") not in _DEAD:
+                log.warning(
+                    f"{y}: EWDS holds a second request {a['request_id']} for this year "
+                    f"beside {entry['request_id']} in the ledger. Left alone, and counted "
+                    "until it ends"
+                )
+                continue
+        elif y not in waiting:
+            log.warning(
+                f"{y}: EWDS holds request {a['request_id']} for a year this run does "
+                "not need. Left alone, and counted until it ends"
+            )
+            continue
+        jobs[str(y)] = {
+            "request_id": a["request_id"],
+            "submitted": _utc(a["created"]).isoformat(timespec="seconds"),
+            "attempts": (entry["attempts"] + 1) if entry else 1,
+        }
+        _save_jobs(storage, jobs)
+        if y in waiting:
+            waiting.remove(y)
+        pending[y] = jobs[str(y)]
+        log.info(
+            f"{y}: EWDS already holds request {a['request_id']}, which the ledger did "
+            "not have. Taken up, nothing requested"
+        )
+
+
 def _in_bronze(storage, version: Version, year: int) -> bool:
     """A year counts as in bronze only with bytes behind it: clearing stale blocks before a
     staged upload leaves a zero-byte blob if the download then breaks before the commit.
@@ -472,12 +545,14 @@ def cmd_run(
                   run stops. On success the result is streamed straight into bronze.
     4. load:      bronze -> q.zarr by latitude band, then the record is written
 
-    At most `max_queued` requests are kept at EWDS at a time, and the next year is requested
-    when one comes back. EWDS runs one request per key at a time, so two keeps it busy while
-    a finished year is loaded, and anyone else using the same key waits behind two requests
-    at most, not behind the whole backfill. `href` streams a result link EWDS already holds
-    (one year). `ewds` is the client to use; by default one is made from the key in the
-    environment.
+    At most `max_queued` mirror requests are kept at EWDS at a time on this key, and the
+    next year is requested when one comes back. The count is taken from EWDS itself, so it
+    includes requests of other runs, of other years and of the other GloFAS version, and
+    requests the ledger lost (see _adopt_lost_requests). EWDS runs one request per key at a
+    time, so two keeps it busy while a finished year is loaded, and anyone else using the
+    same key waits behind two requests at most, not behind the whole backfill. `href`
+    streams a result link EWDS already holds (one year). `ewds` is the client to use; by
+    default one is made from the key in the environment.
     """
     check_years(version, years)
     if max_queued < 1:
@@ -522,10 +597,25 @@ def cmd_run(
             else:
                 waiting.append(y)
         _save_jobs(storage, jobs)
+        _adopt_lost_requests(ewds, storage, version, jobs, waiting, pending)
     while todo:
-        while waiting and len(pending) < max_queued:
-            y = waiting.pop(0)
-            pending[y] = _submit(ewds, storage, version, jobs, y, "new")
+        if waiting and len(pending) < max_queued:
+            held = {e["request_id"] for e in pending.values()}
+            others = [
+                a
+                for a in _mirror_requests(ewds.active())
+                if a["request_id"] not in held
+            ]
+            room = max_queued - len(pending) - len(others)
+            if room <= 0:
+                log.info(
+                    f"not requesting yet: {len(others)} other mirror request(s) on this "
+                    f"key at EWDS, years {sorted(a['year'] for a in others)}"
+                )
+            while waiting and room > 0:
+                y = waiting.pop(0)
+                pending[y] = _submit(ewds, storage, version, jobs, y, "new")
+                room -= 1
         progressed = False
         for y in list(todo):
             if y in waiting:
@@ -534,6 +624,13 @@ def cmd_run(
                 e = pending[y]
                 job = ewds.job(e["request_id"])
                 if job is None:
+                    if any(a["request_id"] == e["request_id"] for a in ewds.active()):
+                        # the key's own list still has it: the lookup failed, not the request
+                        log.warning(
+                            f"{y}: request {e['request_id']} could not be looked up but "
+                            "is still in the key's list at EWDS, polling again"
+                        )
+                        continue
                     pending[y] = _submit(
                         ewds,
                         storage,
@@ -559,7 +656,7 @@ def cmd_run(
                     )
                     del pending[y]
                     progressed = True
-                elif status in ("failed", "dismissed", "rejected"):
+                elif status in _DEAD:
                     pending[y] = _submit(
                         ewds,
                         storage,

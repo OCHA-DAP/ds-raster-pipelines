@@ -11,6 +11,7 @@ import requests
 from tiny_glofas import TEST_VERSION, put_bronze, write_year_file, year_stamps
 
 from src.glofas import mirror
+from src.glofas.ewds import reanalysis_request, reanalysis_year
 
 
 class FakeEwds:
@@ -18,37 +19,81 @@ class FakeEwds:
 
     `script[year]` is a list with one entry per request made for that year. Each
     entry is the status that request reports when polled.
+
+    `already_there` are requests the key holds that this run did not make, as
+    (request_id, request, lists): the request is queued for that many listings
+    of the key's requests, then it has ended. `lost` are requests this run's
+    ledger should have and does not, as {request_id: request}: queued until
+    the run polls them, then successful.
     """
 
-    def __init__(self, script, tmp_path, invisible=()):
+    def __init__(self, script, tmp_path, invisible=(), already_there=(), lost=None):
         self.script = {y: list(s) for y, s in script.items()}
         self.tmp_path = tmp_path
         self.invisible = set(invisible)
         self.submitted, self.dismissed = [], []
         self.status = {}
+        self.requests = {}
         self.collected = set()
         self.most_at_once = 0
+        self.lists_left = {}
+        self.others_at_submit = []
+        for request_id, request, lists in already_there:
+            self.status[request_id] = "accepted"
+            self.requests[request_id] = request
+            self.lists_left[request_id] = lists
+        self.lost = dict(lost or {})
+        for request_id, request in self.lost.items():
+            self.status[request_id] = "accepted"
+            self.requests[request_id] = request
 
     def _at_ewds(self):
-        """Requests that are queued, running, or done but not yet downloaded."""
+        """The mirror's requests that are queued, running, or done but not yet downloaded."""
         return [
             r
             for r, status in self.status.items()
-            if status in ("accepted", "running")
-            or (status == "successful" and r not in self.collected)
+            if reanalysis_year(self.requests.get(r, {}))
+            and (
+                status in ("accepted", "running")
+                or (status == "successful" and r not in self.collected)
+            )
         ]
 
     def submit(self, request):
         year = int(request["year"][0])
         request_id = f"req-{year}-{sum(y == year for y, _ in self.submitted) + 1}"
         self.submitted.append((year, request_id))
+        self.others_at_submit.append(len(self.lists_left))
         self.status[request_id] = self.script[year].pop(0)
+        self.requests[request_id] = request
         self.most_at_once = max(self.most_at_once, len(self._at_ewds()))
         return request_id
+
+    def active(self):
+        out = [
+            {
+                "request_id": r,
+                "status": status,
+                "created": "2026-12-01T00:00:00.000000",
+                "started": None,
+                "request": self.requests[r],
+            }
+            for r, status in self.status.items()
+            if status in ("accepted", "running") and r in self.requests
+        ]
+        for r in list(self.lists_left):
+            self.lists_left[r] -= 1
+            if self.lists_left[r] <= 0:
+                del self.lists_left[r]
+                self.status[r] = "successful"
+                self.collected.add(r)  # its owner took it; not this run's business
+        return out
 
     def job(self, request_id):
         if request_id in self.invisible:
             return None
+        if request_id in self.lost:
+            self.status[request_id] = "successful"
         return {"status": self.status[request_id], "metadata": "why it ended"}
 
     def result_href(self, request_id):
@@ -216,6 +261,107 @@ def test_request_this_key_cannot_see_is_made_again_within_the_limit(ready, tmp_p
     ewds.invisible.add("req-2001-1")
     with pytest.raises(RuntimeError, match="not visible to this key"):
         mirror.cmd_run(ready, TEST_VERSION, [2001], poll_s=0, ewds=ewds)
+
+
+def _request(year, version=TEST_VERSION):
+    return reanalysis_request(version.system_version, year)
+
+
+def test_request_the_ledger_lost_is_taken_up_not_made_again(ready, tmp_path):
+    """A submit can reach EWDS without its id reaching the ledger: the answer is
+    lost, or the ledger cannot be written. The next run must find that request
+    in the key's list and use it. Asking again would leave two requests for one
+    year in a queue the team shares."""
+    ewds = FakeEwds({}, tmp_path, lost={"lost-2001-1": _request(2001)})
+    mirror.cmd_run(ready, TEST_VERSION, [2001], poll_s=0, ewds=ewds)
+    assert ewds.submitted == []
+    assert _ledger(ready)["2001"] == {
+        "request_id": "lost-2001-1",
+        "submitted": "2026-12-01T00:00:00+00:00",
+        "attempts": 1,
+    }
+    assert _loaded(ready) == ["2001"]
+
+
+def test_lost_request_replaces_a_dead_one_in_the_ledger_and_is_counted(ready, tmp_path):
+    """The ledger's request failed, and the request made after it never reached
+    the ledger. The lost one is taken up, and it counts as an attempt."""
+    ewds = FakeEwds({}, tmp_path, lost={"lost-2001-2": _request(2001)})
+    ewds.status["req-2001-1"] = "failed"
+    ready.write_bytes(
+        "bronze/_jobs.json",
+        json.dumps(
+            {"2001": {"request_id": "req-2001-1", "submitted": None, "attempts": 1}}
+        ).encode(),
+    )
+    mirror.cmd_run(ready, TEST_VERSION, [2001], poll_s=0, ewds=ewds)
+    assert ewds.submitted == []
+    assert _ledger(ready)["2001"]["request_id"] == "lost-2001-2"
+    assert _ledger(ready)["2001"]["attempts"] == 2
+
+
+def test_requests_of_other_runs_on_the_key_count_towards_the_limit(ready, tmp_path):
+    """The limit protects everyone else on the key, so it has to count what EWDS
+    holds, not what this run made. Two runs for different years, or for v4 and
+    v5, must not put four requests in the queue."""
+    other_version = "version_4_0"
+    ewds = FakeEwds(
+        {2000: ["successful"], 2001: ["successful"]},
+        tmp_path,
+        already_there=[
+            ("other-run-1990", reanalysis_request(other_version, 1990), 3),
+            ("other-run-1991", reanalysis_request(other_version, 1991), 5),
+        ],
+    )
+    mirror.cmd_run(ready, TEST_VERSION, [2000, 2001], poll_s=0, max_queued=2, ewds=ewds)
+    assert ewds.most_at_once == 2
+    assert ewds.dismissed == []  # another run's requests are never dismissed
+    assert _loaded(ready) == ["2000", "2001"]
+
+
+def test_other_jobs_requests_on_the_key_are_not_the_mirrors(ready, tmp_path):
+    """Monitoring jobs ask the same dataset, with the same key, for a few days
+    over one basin. Those are not counted and not touched."""
+    monitoring = {
+        **_request(2001),
+        "product_type": "intermediate",
+        "area": [5, 41, 1, 46],
+    }
+    ewds = FakeEwds(
+        {2000: ["successful"], 2001: ["successful"]},
+        tmp_path,
+        already_there=[
+            ("monitoring-1", monitoring, 99),
+            ("monitoring-2", monitoring, 99),
+        ],
+    )
+    mirror.cmd_run(ready, TEST_VERSION, [2000, 2001], poll_s=0, max_queued=2, ewds=ewds)
+    assert [y for y, _ in ewds.submitted] == [2000, 2001]
+    # both were asked while the two monitoring requests were still queued
+    assert ewds.others_at_submit == [2, 2]
+    assert ewds.dismissed == []
+
+
+def test_request_that_cannot_be_looked_up_but_is_listed_is_not_made_again(
+    ready, tmp_path
+):
+    """One failed lookup is not proof that a request is gone. If the key's own
+    list still has it, it is polled again, not requested a second time."""
+    ewds = FakeEwds({2001: ["accepted"]}, tmp_path)
+    looked_up = []
+    real_job = ewds.job
+
+    def job(request_id, **kw):
+        looked_up.append(request_id)
+        if len(looked_up) == 1:
+            return None  # EWDS answers 404 once
+        ewds.status[request_id] = "successful"
+        return real_job(request_id)
+
+    ewds.job = job
+    mirror.cmd_run(ready, TEST_VERSION, [2001], poll_s=0, ewds=ewds)
+    assert ewds.submitted == [(2001, "req-2001-1")]
+    assert _loaded(ready) == ["2001"]
 
 
 def test_stuck_request_is_dismissed_before_it_is_made_again(ready, tmp_path):
