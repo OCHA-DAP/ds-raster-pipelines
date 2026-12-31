@@ -540,9 +540,10 @@ def cmd_run(
     1. loaded?    q.zarr/_loaded/<year>.json exists  -> nothing to do
     2. in bronze? the year's file is there           -> go to 4
     3. EWDS:      request id in bronze/_jobs.json; poll it. A failed request, an id this key
-                  cannot see, or one older than ewds_timeout_h is requested again, the last
-                  after dismissing the old request. MAX_ATTEMPTS requests per year, then the
-                  run stops. On success the result is streamed straight into bronze.
+                  cannot see, or one that has been running for more than ewds_timeout_h
+                  is requested again, the last after dismissing the old request.
+                  MAX_ATTEMPTS requests per year, then the run stops. On success the
+                  result is streamed straight into bronze.
     4. load:      bronze -> q.zarr by latitude band, then the record is written
 
     At most `max_queued` mirror requests are kept at EWDS at a time on this key, and the
@@ -582,6 +583,7 @@ def cmd_run(
         if y not in need:
             log.info(f"{y}: already in bronze")
     pending: dict[int, dict] = {}  # requested, not yet in bronze
+    slow: set[str] = set()  # requests already reported as slow
     waiting: list[int] = []  # not requested yet
     jobs: dict = {}
     if need:
@@ -641,10 +643,18 @@ def cmd_run(
                     )
                     continue
                 status = job.get("status")
-                age_h = (
-                    (_now() - dt.datetime.fromisoformat(e["submitted"])).total_seconds()
-                    / 3600
+                # a request waits in the queue for as long as EWDS is busy (hours, on a
+                # slow day), and dismissing it there only sends the year to the back. So
+                # the timeout counts the time it has been running, and a long wait in the
+                # queue is reported, once, and left alone.
+                queued_h = (
+                    (_now() - _utc(e["submitted"])).total_seconds() / 3600
                     if e.get("submitted")
+                    else 0.0
+                )
+                running_h = (
+                    (_now() - _utc(job["started"])).total_seconds() / 3600
+                    if status == "running" and job.get("started")
                     else 0.0
                 )
                 if status == "successful":
@@ -666,8 +676,8 @@ def cmd_run(
                         f"request {e['request_id']} {status}: {str(job.get('metadata', ''))[:300]}",
                     )
                     continue
-                elif age_h > ewds_timeout_h:
-                    # dismissed first: left in the queue it would still run, for nobody,
+                elif running_h > ewds_timeout_h:
+                    # dismissed first: left there it would go on running, for nobody,
                     # ahead of the new request and of everyone else on the key
                     ewds.dismiss(e["request_id"])
                     pending[y] = _submit(
@@ -676,10 +686,17 @@ def cmd_run(
                         version,
                         jobs,
                         y,
-                        f"request {e['request_id']} still {status} after {age_h:.1f} h, dismissed",
+                        f"request {e['request_id']} has been running for {running_h:.1f} h, "
+                        "dismissed",
                     )
                     continue
                 else:
+                    if queued_h > ewds_timeout_h and e["request_id"] not in slow:
+                        slow.add(e["request_id"])
+                        log.warning(
+                            f"{y}: request {e['request_id']} is {status} "
+                            f"{queued_h:.1f} h after it was made. Left where it is"
+                        )
                     continue
             if y not in pending and _in_bronze(storage, version, y):
                 if do_load:
@@ -1006,7 +1023,8 @@ def _parser() -> argparse.ArgumentParser:
             "--ewds-timeout-h",
             type=float,
             default=6.0,
-            help="dismiss a request older than this and make it again",
+            help="dismiss a request that has been running for longer than this and make "
+            "it again; one still waiting in the queue is reported and left alone",
         )
     sub.add_parser(
         "status",

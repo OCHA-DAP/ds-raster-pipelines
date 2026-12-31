@@ -36,6 +36,7 @@ class FakeEwds:
         self.requests = {}
         self.collected = set()
         self.most_at_once = 0
+        self.started = {}
         self.lists_left = {}
         self.others_at_submit = []
         for request_id, request, lists in already_there:
@@ -94,7 +95,11 @@ class FakeEwds:
             return None
         if request_id in self.lost:
             self.status[request_id] = "successful"
-        return {"status": self.status[request_id], "metadata": "why it ended"}
+        return {
+            "status": self.status[request_id],
+            "started": self.started.get(request_id),
+            "metadata": "why it ended",
+        }
 
     def result_href(self, request_id):
         assert self.status[request_id] == "successful"
@@ -364,26 +369,80 @@ def test_request_that_cannot_be_looked_up_but_is_listed_is_not_made_again(
     assert _loaded(ready) == ["2001"]
 
 
-def test_stuck_request_is_dismissed_before_it_is_made_again(ready, tmp_path):
-    """A request older than the timeout is taken out of the EWDS queue first.
-    Left there it would still run, for nobody, ahead of everything else on the key."""
-    ewds = FakeEwds({2001: ["successful"]}, tmp_path)
-    ewds.status["req-stuck"] = "accepted"
-    ready.write_bytes(
+def _old_request_in_ledger(storage, request_id):
+    storage.write_bytes(
         "bronze/_jobs.json",
         json.dumps(
             {
                 "2001": {
-                    "request_id": "req-stuck",
+                    "request_id": request_id,
                     "submitted": "2000-01-01T00:00:00+00:00",
                     "attempts": 1,
                 }
             }
         ).encode(),
     )
+
+
+def test_request_running_too_long_is_dismissed_before_it_is_made_again(ready, tmp_path):
+    """A request that has run for longer than the timeout is taken out of EWDS
+    first. Left there it would go on running, for nobody, ahead of everything
+    else on the key."""
+    ewds = FakeEwds({2001: ["successful"]}, tmp_path)
+    ewds.status["req-stuck"] = "running"
+    ewds.started["req-stuck"] = "2000-01-01T00:10:00.000000"  # as EWDS writes it
+    _old_request_in_ledger(ready, "req-stuck")
     mirror.cmd_run(ready, TEST_VERSION, [2001], poll_s=0, ewds_timeout_h=6, ewds=ewds)
     assert ewds.dismissed == ["req-stuck"]
     assert [r for _, r in ewds.submitted] == ["req-2001-1"]
+    assert _loaded(ready) == ["2001"]
+
+
+def test_request_waiting_long_in_the_queue_is_left_there(ready, tmp_path, caplog):
+    """On a slow day a request waits for hours before EWDS starts it. Dismissing
+    it then sends the year to the back of the queue, and three such days would
+    stop the run. However long it has waited, it is reported and left alone."""
+    ewds = FakeEwds({}, tmp_path)
+    ewds.status["req-2001-queued"] = "accepted"
+    _old_request_in_ledger(ready, "req-2001-queued")
+    polls = []
+    real_job = ewds.job
+
+    def job(request_id):
+        polls.append(request_id)
+        if len(polls) == 4:
+            ewds.status[request_id] = "successful"
+        return real_job(request_id)
+
+    ewds.job = job
+    with caplog.at_level("WARNING"):
+        mirror.cmd_run(
+            ready, TEST_VERSION, [2001], poll_s=0, ewds_timeout_h=6, ewds=ewds
+        )
+    assert ewds.dismissed == [] and ewds.submitted == []
+    assert _ledger(ready)["2001"]["attempts"] == 1
+    assert _loaded(ready) == ["2001"]
+    # said once, not at every poll
+    assert sum("Left where it is" in r.message for r in caplog.records) == 1
+
+
+def test_request_that_only_just_started_running_is_not_dismissed(ready, tmp_path):
+    """The timeout counts from when EWDS started the request, not from when it
+    was made: one that waited a day and then started is given its full time."""
+    ewds = FakeEwds({}, tmp_path)
+    ewds.status["req-2001-late"] = "running"
+    ewds.started["req-2001-late"] = mirror._now().isoformat()
+    _old_request_in_ledger(ready, "req-2001-late")
+    real_job = ewds.job
+
+    def job(request_id):
+        out = real_job(request_id)
+        ewds.status[request_id] = "successful"  # done by the next poll
+        return out
+
+    ewds.job = job
+    mirror.cmd_run(ready, TEST_VERSION, [2001], poll_s=0, ewds_timeout_h=6, ewds=ewds)
+    assert ewds.dismissed == [] and ewds.submitted == []
     assert _loaded(ready) == ["2001"]
 
 
