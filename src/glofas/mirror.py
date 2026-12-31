@@ -444,14 +444,26 @@ def _utc(stamp: str) -> dt.datetime:
     return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
 
 
-def _mirror_requests(active: list[dict]) -> list[dict]:
+def _mirror_requests(active: list[dict], held=()) -> list[dict]:
     """Of the key's queued or running requests, the ones the mirror makes: one whole
-    year of the whole globe, of any version. Each gets `system_version` and `year`."""
+    year of the whole globe, of any version. Each gets `system_version` and `year`.
+
+    `held` are ids of requests this run made. One of those that is listed but not
+    recognised means EWDS records the mirror's requests in a form this code does not
+    know, and then no count of them can be trusted: that stops the run.
+    """
     out = []
     for a in active:
         found = reanalysis_year(a["request"])
         if found:
             out.append({**a, "system_version": found[0], "year": found[1]})
+        elif a["request_id"] in held:
+            raise RuntimeError(
+                f"EWDS lists request {a['request_id']}, which this run made, but not as "
+                "a request the mirror makes. The mirror's requests on the key can "
+                "therefore not be counted. Not requesting anything more. EWDS has it "
+                f"as: {json.dumps(a['request'])[:600]}"
+            )
     return out
 
 
@@ -688,6 +700,7 @@ def cmd_run(
     slow: set[str] = set()  # requests already reported as slow
     why: dict[int, str] = {}  # the reason a year is requested again
     held_back = False  # whether the protected hours have been reported
+    recognised = False  # whether EWDS has listed a request of this run as the mirror's
 
     def again(y: int, reason: str) -> None:
         """Put the year back in line for a request. It is made at the top of the loop,
@@ -726,7 +739,7 @@ def cmd_run(
             held = {e["request_id"] for e in pending.values()}
             others = [
                 a
-                for a in _mirror_requests(ewds.active())
+                for a in _mirror_requests(ewds.active(), held)
                 if a["request_id"] not in held
             ]
             room = max_queued - len(pending) - len(others)
@@ -747,6 +760,16 @@ def cmd_run(
                     refreshes=refresh.get(y),
                 )
                 room -= 1
+                if not recognised:
+                    # once per run: is the request just made in the key's list, in the
+                    # form the count relies on? _mirror_requests raises if it is listed
+                    # in another form. Not listed means EWDS had the result ready, so
+                    # the next request is looked at.
+                    made = pending[y]["request_id"]
+                    recognised = any(
+                        a["request_id"] == made
+                        for a in _mirror_requests(ewds.active(), {made})
+                    )
         progressed = False
         for y in list(todo):
             if y in waiting:
@@ -1049,8 +1072,8 @@ def check_file_version(
     Nothing in a year's file says which version it is: v4 and v5 share the grid, the
     cells, the variable and the stamps, and EWDS has served one version under the other's
     name. So the file is compared with the other version's store, at the cells with the
-    largest upstream area, on the days both hold. Two versions never agree there on every
-    day of a year; a file that does is the other version's.
+    largest upstream area, on the days both hold. Two versions do not agree on every day
+    of a year at any of those cells, so a file that does, at even one, is refused.
 
     The other store may not exist, or may not hold the year. Then the check cannot be
     made, and that is an error unless `skip` says to load without it. Returns what was
@@ -1097,11 +1120,11 @@ def check_file_version(
     for i, (r, c) in enumerate(zip(at.row.values, at.col.values)):
         mine = np.asarray(variable[:, int(r), int(c)], dtype="float32")[both]
         equal += int(np.array_equal(mine, theirs[i], equal_nan=True))
-    if equal == len(cells):
+    if equal:
         raise ValueError(
-            f"{year}: this file holds {other.name} data, not {version.name}: at the "
-            f"{len(cells)} cells with the largest upstream area it equals the "
-            f"{other.name} store on every one of {int(both.sum())} days. "
+            f"{year}: this file holds {other.name} data, not {version.name}: at "
+            f"{equal} of the {len(cells)} cells with the largest upstream area it equals "
+            f"the {other.name} store on every one of {int(both.sum())} days. "
             f"{version.system_version} was asked for. Nothing was written."
         )
     return {

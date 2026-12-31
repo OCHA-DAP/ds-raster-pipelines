@@ -95,6 +95,19 @@ def test_submit_is_sent_once_and_a_failure_raises(http, status):
     assert len(http.sent("POST", EXECUTION)) == 1
 
 
+def test_submit_is_sent_once_when_the_answer_times_out(http):
+    """The case that matters most: EWDS may well have accepted a request whose
+    answer never arrived. Sending it again would make a second one."""
+
+    def no_answer(req):
+        raise requests.exceptions.ReadTimeout("no answer in 60 s")
+
+    http.routes[("POST", EXECUTION)] = no_answer
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        Ewds("key").submit(reanalysis_request("version_5_0", 1999))
+    assert len(http.sent("POST", EXECUTION)) == 1
+
+
 def _record(job_id, status, request):
     return {
         "jobID": job_id,
@@ -208,6 +221,11 @@ def test_only_a_whole_year_of_the_whole_globe_is_the_mirrors_request():
         "version_4_0",
         2001,
     )
+    # and keeps a value as it was sent, which for another client may be a list of one
+    assert reanalysis_year(
+        {**mine, "system_version": ["version_4_0"], "timespan": ["time_mean"]}
+    ) == ("version_4_0", 2001)
+    assert reanalysis_year({**mine, "year": ["2001", "2002"]}) is None
     assert reanalysis_year({**mine, "area": [5, 41, 1, 46]}) is None
     assert reanalysis_year({**mine, "product_type": "intermediate"}) is None
     assert reanalysis_year({**mine, "month": ["12"]}) is None

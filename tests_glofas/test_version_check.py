@@ -11,9 +11,11 @@ Here two small versions, `va` and `vb`, each name the other.
 import dataclasses
 import json
 
+import numpy as np
 import pytest
 import zarr
 from tiny_glofas import (
+    AREA,
     LAND,
     TEST_VERSION,
     write_static,
@@ -80,7 +82,21 @@ def test_file_that_equals_the_other_version_is_refused(a, b):
     """The file asked for as va is the vb file, byte for byte. It must not be
     loaded: the store would then say va and hold vb."""
     _put(a, VA, 2001)  # the same values as vb's 2001
-    with pytest.raises(ValueError, match="this file holds vb data, not va"):
+    with pytest.raises(ValueError, match="this file holds vb data, not va: at 10 of"):
+        mirror.cmd_load(a, VA, [2001])
+    _nothing_written(a, 2001)
+
+
+def test_file_that_equals_the_other_version_at_one_cell_is_refused(a, b):
+    """Two model versions do not give the same discharge at a large river for a
+    whole year. One cell that does is enough to stop: a file that passed with a
+    few cells equal would be a mix nobody can explain later."""
+    stamps = year_stamps(2001)
+    values = year_values(stamps) + 1.0
+    biggest = np.unravel_index(np.nanargmax(AREA), AREA.shape)
+    values[(slice(None), *biggest)] -= 1.0  # this one cell as in vb
+    write_year_file(a._path(VA.bronze(2001)), stamps, values=values)
+    with pytest.raises(ValueError, match="at 1 of the"):
         mirror.cmd_load(a, VA, [2001])
     _nothing_written(a, 2001)
 

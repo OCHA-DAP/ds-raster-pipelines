@@ -71,11 +71,19 @@ def reanalysis_year(request: dict) -> tuple[str, int] | None:
     The key is shared: other jobs ask the same dataset for other things (a few
     days over one basin), and those are not the mirror's.
     """
+
+    def one(value):
+        """EWDS keeps a value as it was sent: alone, or as a list of one."""
+        if isinstance(value, (list, tuple)):
+            if len(value) != 1:
+                raise ValueError("not a single value")
+            return value[0]
+        return value
+
     try:
-        system_version = request["system_version"]
-        years = request["year"]
-        year = int(years[0] if isinstance(years, (list, tuple)) else years)
-    except (KeyError, IndexError, TypeError, ValueError):
+        system_version = one(request["system_version"])
+        year = int(one(request["year"]))
+    except (KeyError, TypeError, ValueError):
         return None
     if not isinstance(system_version, str):
         return None

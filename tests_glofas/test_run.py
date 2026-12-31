@@ -348,6 +348,32 @@ def test_other_jobs_requests_on_the_key_are_not_the_mirrors(ready, tmp_path):
     assert ewds.dismissed == []
 
 
+def test_run_stops_if_ewds_lists_its_own_request_in_a_form_it_does_not_know(
+    ready, tmp_path, monkeypatch
+):
+    """The count of the key's requests rests on recognising the mirror's own
+    requests in the list EWDS gives. If EWDS ever records them differently, the
+    count would quietly be zero and the limit would stop holding. The run's own
+    request is the test: listed but not recognised, the run stops."""
+    ewds = FakeEwds({2000: ["accepted"], 2001: ["accepted"]}, tmp_path)
+    real_active = ewds.active
+
+    def active():
+        return [
+            {**a, "request": {**a["request"], "year": "2000/to/2000"}}
+            for a in real_active()
+        ]
+
+    ewds.active = active
+    # the run must stop before it waits for anything
+    monkeypatch.setattr(mirror.time, "sleep", lambda s: pytest.fail("the run went on"))
+    with pytest.raises(RuntimeError, match="can therefore not be counted"):
+        mirror.cmd_run(
+            ready, TEST_VERSION, [2000, 2001], poll_s=0, max_queued=2, ewds=ewds
+        )
+    assert [y for y, _ in ewds.submitted] == [2000]  # nothing after the first
+
+
 def test_request_that_cannot_be_looked_up_but_is_listed_is_not_made_again(
     ready, tmp_path
 ):
