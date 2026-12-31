@@ -465,7 +465,7 @@ def _check_attempts(jobs: dict, year: int, why: str) -> None:
         raise RuntimeError(
             f"{year}: not requesting again ({why}): {prev['attempts']} requests have "
             f"already been made for this year, the last one {prev['request_id']}. Look at "
-            "it on the EWDS site, then remove the year from bronze/_jobs.json to start over."
+            "it on the EWDS site, then remove its entry from bronze/_jobs.json to start over."
         )
 
 
@@ -617,19 +617,23 @@ def _in_bronze(storage, version: Version, year: int) -> bool:
 def _stream_to_bronze(
     storage,
     version: Version,
-    year: int,
+    year,
     href: str,
     attempts: int = 4,
     wait_s: int = 60,
+    name: str | None = None,
 ) -> int:
     """EWDS drops long downloads now and then, so a broken stream is restarted from
-    scratch, the partial upload of the failed try discarded. The last failure raises."""
+    scratch, the partial upload of the failed try discarded. The last failure raises.
+
+    The file goes to `name`, or to the version's bronze file for `year`.
+    """
     for i in range(1, attempts + 1):
         try:
             with requests.get(href, stream=True, timeout=3600) as r:
                 r.raise_for_status()
                 return storage.upload_stream(
-                    version.bronze(year),
+                    name or version.bronze(year),
                     r.iter_content(chunk_size=2**20),
                     int(r.headers.get("Content-Length", 0)) or None,
                 )

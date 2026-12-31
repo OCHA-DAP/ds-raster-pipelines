@@ -124,12 +124,92 @@ def reanalysis_year(request: dict) -> tuple[str, int] | None:
     return system_version, year
 
 
-class Ewds:
-    """Submit, poll, list, collect and dismiss EWDS requests with one key."""
+REFORECAST = "cems-glofas-reforecast"
+DISCHARGE = "average_river_discharge_in_the_last_24_hours"
+CATALOGUE_URL = f"{EWDS_URL}/catalogue/v1/collections"
 
-    def __init__(self, key: str):
+
+def fetch_constraints(dataset: str) -> list[dict]:
+    """What EWDS says it holds for a dataset: the constraints behind its download form.
+
+    A list of blocks, each a set of values that can be asked for together.
+    """
+    r = requests.get(f"{CATALOGUE_URL}/{dataset}", timeout=60)
+    r.raise_for_status()
+    links = [
+        x["href"] for x in r.json().get("links", []) if x.get("rel") == "constraints"
+    ]
+    if len(links) != 1:
+        raise ValueError(
+            f"{dataset}: expected one constraints link in the EWDS catalogue, found "
+            f"{len(links)}"
+        )
+    r = requests.get(links[0], timeout=120)
+    r.raise_for_status()
+    return r.json()
+
+
+def reforecast_blocks(
+    constraints: list[dict], system_version: str, reference_year: int
+) -> dict[str, dict]:
+    """The reforecast start dates EWDS holds for one version and reference year.
+
+    Returns {"MM-DD": block}. EWDS lists some dates twice; two blocks for a date must say
+    the same thing, or it is not clear what a request for that date would return.
+    """
+    out: dict[str, dict] = {}
+    for b in constraints:
+        if (
+            system_version not in b.get("system_version", [])
+            or DISCHARGE not in b.get("variable", [])
+            or str(reference_year) not in b.get("year", [])
+        ):
+            continue
+        for month in b["month"]:
+            for day in b["day"]:
+                start = f"{month}-{day}"
+                if start in out and out[start] != b:
+                    raise ValueError(
+                        f"EWDS lists {reference_year}-{start} of {system_version} twice, "
+                        "with different contents"
+                    )
+                out[start] = b
+    return out
+
+
+def reforecast_request(
+    block: dict, system_version: str, reference_year: int, start: str, lead_days
+) -> dict:
+    """One start date of the reforecast for the whole globe: the 20 past years EWDS
+    holds for it, the control run and the perturbed members, the lead times given.
+
+    Built from the block EWDS publishes for the date, so it asks only for what is there.
+    """
+    month, day = start.split("-")
+    return {
+        "system_version": [system_version],
+        "variable": [DISCHARGE],
+        "timespan": ["time_mean"],
+        "product_type": ["control_reforecast", "ensemble_perturbed_reforecast"],
+        "year": [str(reference_year)],
+        "month": [month],
+        "day": [day],
+        "hyear": sorted(block["hyear"]),
+        "hmonth": sorted(block["hmonth"]),
+        "hday": sorted(block["hday"]),
+        "leadtime_hour": [str(24 * d) for d in lead_days],
+        "data_format": "netcdf",
+        "download_format": "unarchived",
+    }
+
+
+class Ewds:
+    """Submit, poll, list, collect and dismiss EWDS requests with one key, on one dataset."""
+
+    def __init__(self, key: str, dataset: str = DATASET):
         import cdsapi
 
+        self.dataset = dataset
         self._headers = {"PRIVATE-TOKEN": key}
         # retry_max=1: with its default the client sends the submit again after a
         # timeout or a gateway error and returns only the last id, so a request that
@@ -146,7 +226,7 @@ class Ewds:
 
     def submit(self, request: dict) -> str:
         """Queue a request and return its id without waiting for it. Sent once."""
-        return self._client.retrieve(DATASET, request).request_id
+        return self._client.retrieve(self.dataset, request).request_id
 
     def job(self, request_id: str, with_request: bool = False) -> dict | None:
         """The request's record, or None when this key cannot see that id.
@@ -174,7 +254,7 @@ class Ewds:
         page = 100
         url: str | None = f"{EWDS_URL}/retrieve/v1/jobs"
         params: dict | None = {
-            "processID": DATASET,
+            "processID": self.dataset,
             "status": ["accepted", "running"],
             "limit": page,
         }

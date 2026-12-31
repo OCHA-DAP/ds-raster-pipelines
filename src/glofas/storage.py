@@ -33,6 +33,11 @@ class LocalStorage:
         self.root = pathlib.Path(base_dir) / CONTAINER / prefix
         self.description = str(self.root)
 
+    def archive(self, name: str) -> None:
+        """A local folder has no storage tiers: nothing to do. See AzureStorage.archive."""
+        if not self._path(name).exists():
+            raise FileNotFoundError(name)
+
     def sibling(self, prefix: str) -> "LocalStorage":
         """The folder of another mirror kept beside this one."""
         return LocalStorage(self.base_dir, prefix)
@@ -114,6 +119,11 @@ class AzureStorage:
         self._read_sas = f"DSCI_AZ_BLOB_{mode.upper()}_SAS"
         self._write_sas = f"DSCI_AZ_BLOB_{mode.upper()}_SAS_WRITE"
         self.description = f"{mode} blob, {CONTAINER}/{prefix}"
+
+    def archive(self, name: str) -> None:
+        """Move one file to the Archive tier: kept at a fraction of the cost, and hours
+        of rehydration away from being read again."""
+        self._blob(name, write=True).set_standard_blob_tier("Archive")
 
     def sibling(self, prefix: str) -> "AzureStorage":
         """The folder of another mirror kept beside this one."""
