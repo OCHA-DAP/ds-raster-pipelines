@@ -29,8 +29,13 @@ class LocalStorage:
     """The mirror's folder on local disk, laid out as it is in the container."""
 
     def __init__(self, base_dir, prefix: str):
+        self.base_dir = base_dir
         self.root = pathlib.Path(base_dir) / CONTAINER / prefix
         self.description = str(self.root)
+
+    def sibling(self, prefix: str) -> "LocalStorage":
+        """The folder of another mirror kept beside this one."""
+        return LocalStorage(self.base_dir, prefix)
 
     def _path(self, name: str) -> pathlib.Path:
         return self.root / name
@@ -109,6 +114,10 @@ class AzureStorage:
         self._read_sas = f"DSCI_AZ_BLOB_{mode.upper()}_SAS"
         self._write_sas = f"DSCI_AZ_BLOB_{mode.upper()}_SAS_WRITE"
         self.description = f"{mode} blob, {CONTAINER}/{prefix}"
+
+    def sibling(self, prefix: str) -> "AzureStorage":
+        """The folder of another mirror kept beside this one."""
+        return AzureStorage(self.mode, prefix)
 
     def _container(self, write: bool = False):
         from azure.storage.blob import ContainerClient

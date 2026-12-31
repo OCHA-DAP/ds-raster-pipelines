@@ -274,6 +274,12 @@ resources:
         # loaded until the short year is complete.
         - name: refresh_incomplete
           default: "false"
+        # Each file is compared with the other GloFAS version's store before it
+        # is loaded, because nothing else tells a v4 file from a v5 file. "true"
+        # only for years that store does not hold, where there is nothing to
+        # compare with.
+        - name: skip_version_check
+          default: "false"
 
       job_clusters:
         - job_cluster_key: main
@@ -364,6 +370,8 @@ resources:
               - "{{job.parameters.allow_short_last_year}}"
               - --refresh-incomplete
               - "{{job.parameters.refresh_incomplete}}"
+              - --skip-version-check
+              - "{{job.parameters.skip_version_check}}"
               - --poll
               - "120"
           libraries: *glofas_libraries

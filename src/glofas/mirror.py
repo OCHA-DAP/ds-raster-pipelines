@@ -100,6 +100,9 @@ class Version:
     ldd_file: str
     time_start: pd.Timestamp  # first EWDS stamp on the store's time axis
     time_end: pd.Timestamp  # last one
+    # The version a file could be mistaken for: same grid, cells, variable and stamps.
+    # A year's file is compared with that version's store before it is loaded.
+    other: str | None = None
     grid_shape: tuple[int, int] = GRID_SHAPE
 
     @property
@@ -130,6 +133,7 @@ VERSIONS = {
         ldd_file="ldd_glofas_v4_0.nc",
         time_start=pd.Timestamp("1979-01-02"),
         time_end=pd.Timestamp("2026-01-01"),
+        other="v5",
     ),
     # v5 starts on 1 January 1980, so its first stamp is 2 January 1980. The axis runs
     # past the present on purpose: unloaded days cost nothing to store, the load
@@ -143,6 +147,7 @@ VERSIONS = {
         ldd_file="ldd_5.0.nc",
         time_start=pd.Timestamp("1980-01-02"),
         time_end=pd.Timestamp("2031-01-01"),
+        other="v4",
     ),
 }
 
@@ -575,6 +580,7 @@ def cmd_run(
     max_queued: int = 2,
     protected_utc: tuple[dt.time, dt.time] | None = None,
     refresh_incomplete: bool = False,
+    skip_version_check: bool = False,
     ewds=None,
 ) -> None:
     """One pass per year, every step skipped when its ledger says it is done, so a stopped or
@@ -656,7 +662,13 @@ def cmd_run(
                 f"{todo[0]}: {n / 1e9:.2f} GB streamed from the given link to bronze"
             )
         if do_load:
-            cmd_load(storage, version, todo, short_year=short_year)
+            cmd_load(
+                storage,
+                version,
+                todo,
+                short_year=short_year,
+                skip_version_check=skip_version_check,
+            )
         return
     jobs: dict = _jobs(storage)
 
@@ -819,6 +831,7 @@ def cmd_run(
                         [y],
                         short_year=short_year,
                         replace=[y] if y in refresh else (),
+                        skip_version_check=skip_version_check,
                     )
                 todo.remove(y)
                 progressed = True
@@ -928,8 +941,8 @@ def load_year_file(
     The stamps, the grid and the coordinates are checked before the first band is written.
     The land mask is checked band by band, each before that band is written, so a file
     refused there has its earlier bands in the store and no load record.
-    `before_first_write` is called once, after the first set of checks and before the
-    first band.
+    `before_first_write(variable, times)` is called once, after the first set of checks
+    and before the first band, with the file's discharge variable and its stamps.
     """
     t_wall = time.time()
     n_rows, n_cols = grid_shape
@@ -977,7 +990,7 @@ def load_year_file(
             )
         v.set_auto_mask(False)
         if before_first_write:
-            before_first_write()
+            before_first_write(v, times)
         for r0 in range(0, n_rows, band_rows):
             r1 = min(r0 + band_rows, n_rows)
             c0, c1 = int(row_start[r0]), int(row_start[r1])
@@ -1018,12 +1031,95 @@ def load_year_file(
     }
 
 
+VERSION_CHECK_CELLS = 10
+
+
+def check_file_version(
+    variable,
+    times: pd.DatetimeIndex,
+    year: int,
+    idx: pd.DataFrame,
+    version: Version,
+    storage,
+    skip: bool = False,
+    versions: dict | None = None,
+) -> dict:
+    """Refuse a file that holds the other GloFAS version's data.
+
+    Nothing in a year's file says which version it is: v4 and v5 share the grid, the
+    cells, the variable and the stamps, and EWDS has served one version under the other's
+    name. So the file is compared with the other version's store, at the cells with the
+    largest upstream area, on the days both hold. Two versions never agree there on every
+    day of a year; a file that does is the other version's.
+
+    The other store may not exist, or may not hold the year. Then the check cannot be
+    made, and that is an error unless `skip` says to load without it. Returns what was
+    done, for the load record.
+    """
+    if version.other is None:
+        return {"done": False, "why": "no other version to mistake this one for"}
+    if skip:
+        log.warning(f"{year}: loading without checking that the file is {version.name}")
+        return {"done": False, "why": "skipped on request"}
+    other = (versions or VERSIONS)[version.other]
+    there = storage.sibling(other.prefix)
+    cannot = (
+        f"{year}: cannot check that this file is {version.name} and not {other.name}: "
+        "{why}. --skip-version-check loads it without that check."
+    )
+    if not there.size("q.zarr/zarr.json"):
+        raise RuntimeError(
+            cannot.format(why=f"there is no {other.name} store in {there.description}")
+        )
+    if not there.size(f"q.zarr/_loaded/{year}.json"):
+        raise RuntimeError(
+            cannot.format(why=f"the {other.name} store does not hold {year}")
+        )
+    record = json.loads(there.read_bytes(f"q.zarr/_loaded/{year}.json"))
+    root = zarr.open_group(there.zarr_store(read_only=True), mode="r")
+    # positions in the index, which are the cell numbers of the store
+    cells = np.sort(np.argsort(idx.uparea_km2.values)[-VERSION_CHECK_CELLS:])
+    at = idx.iloc[cells]
+    if (
+        root["q"].shape[0] != len(idx)
+        or not np.allclose(root["lat"][:][cells], at.lat.values, atol=1e-9)
+        or not np.allclose(root["lon"][:][cells], at.lon.values, atol=1e-9)
+    ):
+        raise RuntimeError(
+            cannot.format(why=f"the {other.name} store has other cells than this one")
+        )
+    both = (times >= pd.Timestamp(record["first"])) & (
+        times <= pd.Timestamp(record["last"])
+    )
+    days = (times[both] - EPOCH).days.values - int(root["time"][0])
+    theirs = root["q"].oindex[cells, days]
+    equal = 0
+    for i, (r, c) in enumerate(zip(at.row.values, at.col.values)):
+        mine = np.asarray(variable[:, int(r), int(c)], dtype="float32")[both]
+        equal += int(np.array_equal(mine, theirs[i], equal_nan=True))
+    if equal == len(cells):
+        raise ValueError(
+            f"{year}: this file holds {other.name} data, not {version.name}: at the "
+            f"{len(cells)} cells with the largest upstream area it equals the "
+            f"{other.name} store on every one of {int(both.sum())} days. "
+            f"{version.system_version} was asked for. Nothing was written."
+        )
+    return {
+        "done": True,
+        "against": other.name,
+        "cells": len(cells),
+        "days": int(both.sum()),
+        "cells_equal": equal,
+    }
+
+
 def cmd_load(
     storage,
     version: Version,
     years: list[int],
     short_year: int | None = None,
     replace=(),
+    skip_version_check: bool = False,
 ) -> None:
     """Load years from bronze into the store. `short_year` is the one year allowed to end early.
 
@@ -1031,6 +1127,10 @@ def cmd_load(
     again over what is there. Its old record is removed only when the new file has passed
     the checks made before the first write, and the new record is written last, so between
     the two the year has no record and readers do not see it.
+
+    Each file is first compared with the other version's store (see check_file_version).
+    The record says which version was asked for, with which request, and what the
+    comparison found.
     """
     check_years(version, years)
     idx = load_index(storage)
@@ -1048,9 +1148,19 @@ def cmd_load(
             continue
         _check_no_hole(loaded, [y])
         record = f"q.zarr/_loaded/{y}.json"
-        drop_old_record = (
-            (lambda record=record: storage.delete(record)) if str(y) in loaded else None
-        )
+        checked: dict = {}
+
+        def before_first_write(
+            variable, times, y=y, record=record, had=str(y) in loaded, checked=checked
+        ):
+            checked.update(
+                check_file_version(
+                    variable, times, y, idx, version, storage, skip_version_check
+                )
+            )
+            if had:
+                storage.delete(record)
+
         # from local disk, not memory: the yearly file held in RAM for the whole load,
         # beside the Spark driver, was most of what hung a 14 GB node
         with storage.on_disk(version.bronze(y)) as nc_path:
@@ -1062,8 +1172,14 @@ def cmd_load(
                 idx,
                 may_end_early=(y == short_year),
                 grid_shape=version.grid_shape,
-                before_first_write=drop_old_record,
+                before_first_write=before_first_write,
             )
+        entry = _ledger_entry(_jobs(storage), y)
+        rec["system_version"] = version.system_version
+        # the request in the ledger when the year was loaded; none for a file put in
+        # bronze by hand
+        rec["request_id"] = entry["request_id"] if entry else None
+        rec["version_check"] = checked
         storage.write_bytes(record, json.dumps(rec, indent=1).encode())
         # derived from the records, never hand-merged
         q.attrs["years_loaded"] = loaded_years(storage)
@@ -1159,12 +1275,24 @@ def _parser() -> argparse.ArgumentParser:
         parents=[common, years],
         help="request from EWDS and stream to bronze, without loading",
     )
+    unchecked = argparse.ArgumentParser(add_help=False)
+    unchecked.add_argument(
+        "--skip-version-check",
+        nargs="?",
+        const=True,
+        default=False,
+        type=_flag,
+        help="Load without comparing each file with the other GloFAS version's store. "
+        "Needed when that store does not exist or does not hold the year",
+    )
     sub.add_parser(
-        "load", parents=[common, years, short], help="bronze -> store, for a rebuild"
+        "load",
+        parents=[common, years, short, unchecked],
+        help="bronze -> store, for a rebuild",
     )
     run = sub.add_parser(
         "run",
-        parents=[common, years, short],
+        parents=[common, years, short, unchecked],
         help="the pipeline: request, stream to bronze, load, record; rerun to resume",
     )
     run.add_argument(
@@ -1257,6 +1385,7 @@ def main(argv=None) -> int:
             version,
             years,
             short_year=max(years) if a.allow_short_last_year else None,
+            skip_version_check=a.skip_version_check,
         )
     elif a.cmd == "run":
         cmd_run(
@@ -1270,6 +1399,7 @@ def main(argv=None) -> int:
             max_queued=a.max_queued,
             protected_utc=a.protected_hours,
             refresh_incomplete=a.refresh_incomplete,
+            skip_version_check=a.skip_version_check,
         )
     elif a.cmd == "status":
         cmd_status(storage, version, years)

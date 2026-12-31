@@ -41,6 +41,7 @@ TEST_VERSION = dataclasses.replace(
     time_start=pd.Timestamp("2000-01-02"),
     time_end=pd.Timestamp("2003-01-01"),
     grid_shape=(N_ROWS, N_COLS),
+    other=None,  # one version alone; test_version_check.py builds a pair
 )
 
 
