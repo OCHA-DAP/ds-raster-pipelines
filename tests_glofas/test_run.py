@@ -269,6 +269,40 @@ def test_request_this_key_cannot_see_is_made_again_within_the_limit(ready, tmp_p
         mirror.cmd_run(ready, TEST_VERSION, [2001], poll_s=0, ewds=ewds)
 
 
+def test_next_request_is_made_before_the_year_that_came_back_is_loaded(
+    ready, tmp_path, monkeypatch
+):
+    """Loading a year takes minutes, and so does a request at EWDS. Asking for
+    the next year only after the load would leave EWDS idle for the length of
+    every load, and the backfill on the shared key would take that much longer."""
+    events = []
+    ewds = FakeEwds({y: ["successful"] for y in (2000, 2001, 2002)}, tmp_path)
+    real_submit, real_load = ewds.submit, mirror.load_year_file
+
+    def submit(request):
+        events.append(("ask", int(request["year"][0])))
+        return real_submit(request)
+
+    def load_year_file(nc_path, year, *args, **kwargs):
+        events.append(("load", year))
+        return real_load(nc_path, year, *args, **kwargs)
+
+    ewds.submit = submit
+    monkeypatch.setattr(mirror, "load_year_file", load_year_file)
+    mirror.cmd_run(
+        ready, TEST_VERSION, [2000, 2001, 2002], poll_s=0, max_queued=1, ewds=ewds
+    )
+    assert events == [
+        ("ask", 2000),
+        ("ask", 2001),
+        ("load", 2000),
+        ("ask", 2002),
+        ("load", 2001),
+        ("load", 2002),
+    ]
+    assert ewds.most_at_once == 1  # and still never more than the limit at EWDS
+
+
 def _request(year, version=TEST_VERSION):
     return reanalysis_request(version.system_version, year)
 
