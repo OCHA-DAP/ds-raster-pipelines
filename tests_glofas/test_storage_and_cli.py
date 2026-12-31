@@ -36,6 +36,18 @@ def test_partial_download_never_looks_like_a_file(tmp_path):
     assert storage.read_bytes("bronze/year.nc") == b"abcdef"
 
 
+def test_delete_removes_one_file_and_raises_if_it_is_not_there(tmp_path):
+    """A refresh removes a year's old load record. Removing nothing must not pass
+    for having removed it."""
+    storage = LocalStorage(tmp_path, TEST_VERSION.prefix)
+    storage.write_bytes("q.zarr/_loaded/2001.json", b"{}")
+    storage.write_bytes("q.zarr/_loaded/2002.json", b"{}")
+    storage.delete("q.zarr/_loaded/2001.json")
+    assert sorted(storage.list_sizes("q.zarr/_loaded")) == ["2002.json"]
+    with pytest.raises(FileNotFoundError):
+        storage.delete("q.zarr/_loaded/2001.json")
+
+
 def test_azure_storage_names_the_missing_variable(monkeypatch):
     """Misconfigured must not look like empty: a missing account or token is an
     error that says which variable to set, never an empty listing."""
@@ -140,6 +152,17 @@ def test_requests_are_held_back_in_the_monitoring_hours_unless_told_otherwise():
     for bad in ("16:00-09:30", "10-16-18", "morning"):
         with pytest.raises(SystemExit):
             mirror._parser().parse_args(run + ["--protected-hours", bad])
+
+
+def test_a_refresh_has_to_be_asked_for():
+    """A refresh makes a new request on the shared key, so it is off unless the
+    command says so. The job passes it as text, like the short-year flag."""
+    run = ["run", "--version", "v5", "--start-year", "1980", "--end-year", "1981"]
+    parse = mirror._parser().parse_args
+    assert parse(run).refresh_incomplete is False
+    assert parse(run + ["--refresh-incomplete"]).refresh_incomplete is True
+    assert parse(run + ["--refresh-incomplete", "false"]).refresh_incomplete is False
+    assert parse(run + ["--refresh-incomplete", "true"]).refresh_incomplete is True
 
 
 def test_main_runs_a_command_on_local_storage(tmp_path):

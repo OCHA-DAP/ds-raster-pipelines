@@ -396,16 +396,35 @@ def _check_attempts(jobs: dict, year: int, why: str) -> None:
         )
 
 
-def _submit(ewds, storage, version: Version, jobs: dict, year: int, why: str) -> dict:
-    """Queue a request for the year and write it to the ledger before anything else happens."""
-    _check_attempts(jobs, year, why)
+def _submit(
+    ewds,
+    storage,
+    version: Version,
+    jobs: dict,
+    year: int,
+    why: str,
+    refreshes: str | None = None,
+) -> dict:
+    """Queue a request for the year and write it to the ledger before anything else happens.
+
+    `refreshes` is the `loaded_at` of the load record this request is to replace, for a
+    year that was loaded short. The first request of a refresh starts the count of
+    attempts again: the requests that built the short year are not held against it.
+    """
     prev = _ledger_entry(jobs, year)
+    starts_refresh = refreshes is not None and (
+        prev is None or prev.get("refreshes") != refreshes
+    )
+    if not starts_refresh:
+        _check_attempts(jobs, year, why)
     request_id = ewds.submit(reanalysis_request(version.system_version, year))
     jobs[str(year)] = {
         "request_id": request_id,
         "submitted": _now().isoformat(timespec="seconds"),
-        "attempts": (prev["attempts"] + 1) if prev else 1,
+        "attempts": 1 if starts_refresh or not prev else prev["attempts"] + 1,
     }
+    if refreshes is not None:
+        jobs[str(year)]["refreshes"] = refreshes
     _save_jobs(storage, jobs)
     log.info(f"{year}: EWDS request {request_id} ({why})")
     return jobs[str(year)]
@@ -438,6 +457,7 @@ def _adopt_lost_requests(
     jobs: dict,
     waiting: list[int],
     pending: dict[int, dict],
+    refresh: dict[int, str],
 ) -> None:
     """Take up requests of this version that EWDS holds and the ledger does not.
 
@@ -474,6 +494,8 @@ def _adopt_lost_requests(
             "submitted": _utc(a["created"]).isoformat(timespec="seconds"),
             "attempts": (entry["attempts"] + 1) if entry else 1,
         }
+        if y in refresh:
+            jobs[str(y)]["refreshes"] = refresh[y]
         _save_jobs(storage, jobs)
         if y in waiting:
             waiting.remove(y)
@@ -482,6 +504,22 @@ def _adopt_lost_requests(
             f"{y}: EWDS already holds request {a['request_id']}, which the ledger did "
             "not have. Taken up, nothing requested"
         )
+
+
+def _check_no_hole(loaded: dict, years: list[int], refreshing=()) -> None:
+    """Refuse to load a year while the year before it is loaded short.
+
+    A short year stops before its 1 January stamp. Loading the next year beside it leaves
+    those days missing in the middle of the loaded period, where readers refuse to read.
+    """
+    for y in years:
+        prev = loaded.get(str(y - 1))
+        if prev and prev.get("complete") is False and (y - 1) not in refreshing:
+            raise RuntimeError(
+                f"{y}: {y - 1} is loaded only up to {prev['last']}, so loading {y} would "
+                f"leave days missing between them. Run again with --refresh-incomplete "
+                f"and --start-year {y - 1}, which requests {y - 1} again first."
+            )
 
 
 def _in_bronze(storage, version: Version, year: int) -> bool:
@@ -536,12 +574,14 @@ def cmd_run(
     allow_short_last: bool = False,
     max_queued: int = 2,
     protected_utc: tuple[dt.time, dt.time] | None = None,
+    refresh_incomplete: bool = False,
     ewds=None,
 ) -> None:
     """One pass per year, every step skipped when its ledger says it is done, so a stopped or
     frozen run is simply started again with the same years:
 
-    1. loaded?    q.zarr/_loaded/<year>.json exists  -> nothing to do
+    1. loaded?    q.zarr/_loaded/<year>.json exists  -> nothing to do, unless the record
+                  says the year ended early and `refresh_incomplete` is set (see below)
     2. in bronze? the year's file is there           -> go to 4
     3. EWDS:      request id in bronze/_jobs.json; poll it. A failed request, an id this key
                   cannot see, or one that has been running for more than ewds_timeout_h
@@ -559,7 +599,17 @@ def cmd_run(
 
     Between the two times of `protected_utc` no request is made, new or again: those are
     the hours in which monitoring jobs need the key. Requests made before are still polled
-    and collected. `href` streams a result link EWDS already holds (one year). `ewds` is the client to use; by
+    and collected.
+
+    A year loaded short (`complete: false`, the product's last year at the time) is left
+    as it is unless `refresh_incomplete` is set. Then it is requested again with a new
+    request, the file in bronze is replaced, and the year is loaded over the old one. The
+    old load record stays until the new file has passed every check, and the ledger entry
+    of the new request says which record it replaces, so a stopped refresh carries on
+    with its own request. The year after a short year is not loaded until the short year
+    is complete: it would leave days missing between them.
+
+    `href` streams a result link EWDS already holds (one year). `ewds` is the client to use; by
     default one is made from the key in the environment.
     """
     check_years(version, years)
@@ -568,11 +618,34 @@ def cmd_run(
     # the one year that may end early is fixed here: years are loaded one at a time below
     short_year = max(years) if allow_short_last else None
     loaded = loaded_years(storage) if do_load else {}
-    todo = [y for y in years if str(y) not in loaded]
+    short = {
+        y: loaded[str(y)]
+        for y in years
+        if loaded.get(str(y), {}).get("complete") is False
+    }
+    # year -> loaded_at of the short record a new request is to replace
+    refresh = (
+        {y: r["loaded_at"] for y, r in short.items()} if refresh_incomplete else {}
+    )
+    todo = [y for y in years if str(y) not in loaded or y in refresh]
     for y in years:
-        if y not in todo:
+        if y in todo:
+            continue
+        if y in short:
+            log.info(
+                f"{y}: loaded up to {short[y]['last']}, not to the end of the year. Left "
+                "as it is: --refresh-incomplete requests it again"
+            )
+        else:
             log.info(f"{y}: already loaded, skipping")
+    if do_load:
+        _check_no_hole(loaded, todo, refreshing=refresh)  # before any request
     if href:
+        if refresh:
+            raise ValueError(
+                "--href cannot be used with --refresh-incomplete: a refresh needs a new "
+                "request"
+            )
         if len(todo) != 1:
             raise ValueError("--href takes exactly one year that is not yet loaded")
         if _in_bronze(storage, version, todo[0]):
@@ -585,7 +658,17 @@ def cmd_run(
         if do_load:
             cmd_load(storage, version, todo, short_year=short_year)
         return
-    need = [y for y in todo if not _in_bronze(storage, version, y)]
+    jobs: dict = _jobs(storage)
+
+    def in_bronze(y: int) -> bool:
+        """For a refresh, only the file of the refresh's own request counts: the short
+        file it replaces is in bronze under the same name."""
+        if y in refresh:
+            e = _ledger_entry(jobs, y)
+            return bool(e and e.get("refreshes") == refresh[y] and e.get("in_bronze"))
+        return _in_bronze(storage, version, y)
+
+    need = [y for y in todo if not in_bronze(y)]
     for y in todo:
         if y not in need:
             log.info(f"{y}: already in bronze")
@@ -603,21 +686,20 @@ def cmd_run(
         why[y] = reason
 
     waiting: list[int] = []  # not requested yet
-    jobs: dict = {}
     if need:
         if ewds is None:
             ewds = Ewds(ewds_key())
-        jobs = _jobs(storage)
         for y in need:
             # a year with a request in the ledger is already at EWDS: it is polled, not counted
-            # against max_queued, so an interrupted run picks up exactly where it stopped
+            # against max_queued, so an interrupted run picks up exactly where it stopped.
+            # For a refresh that is only the request made for this refresh.
             entry = _ledger_entry(jobs, y)
-            if entry:
+            if entry and (y not in refresh or entry.get("refreshes") == refresh[y]):
                 pending[y] = entry
             else:
                 waiting.append(y)
         _save_jobs(storage, jobs)
-        _adopt_lost_requests(ewds, storage, version, jobs, waiting, pending)
+        _adopt_lost_requests(ewds, storage, version, jobs, waiting, pending, refresh)
     while todo:
         protected = bool(
             protected_utc and protected_utc[0] <= _now().time() < protected_utc[1]
@@ -643,7 +725,15 @@ def cmd_run(
                 )
             while waiting and room > 0:
                 y = waiting.pop(0)
-                pending[y] = _submit(ewds, storage, version, jobs, y, why.pop(y, "new"))
+                pending[y] = _submit(
+                    ewds,
+                    storage,
+                    version,
+                    jobs,
+                    y,
+                    why.pop(y, "refresh of a short year" if y in refresh else "new"),
+                    refreshes=refresh.get(y),
+                )
                 room -= 1
         progressed = False
         for y in list(todo):
@@ -688,6 +778,9 @@ def cmd_run(
                     log.info(
                         f"{y}: {n / 1e9:.2f} GB streamed to bronze at {_now():%H:%MZ}"
                     )
+                    if y in refresh:
+                        e["in_bronze"] = _now().isoformat(timespec="seconds")
+                        _save_jobs(storage, jobs)
                     del pending[y]
                     progressed = True
                 elif status in _DEAD:
@@ -716,9 +809,17 @@ def cmd_run(
                             f"{queued_h:.1f} h after it was made. Left where it is"
                         )
                     continue
-            if y not in pending and _in_bronze(storage, version, y):
+            if y not in pending and in_bronze(y):
+                if (y - 1) in refresh and (y - 1) in todo:
+                    continue  # loaded once the short year before it has been refreshed
                 if do_load:
-                    cmd_load(storage, version, [y], short_year=short_year)
+                    cmd_load(
+                        storage,
+                        version,
+                        [y],
+                        short_year=short_year,
+                        replace=[y] if y in refresh else (),
+                    )
                 todo.remove(y)
                 progressed = True
         if todo and not progressed:
@@ -820,11 +921,15 @@ def load_year_file(
     may_end_early: bool = False,
     grid_shape: tuple[int, int] = GRID_SHAPE,
     band_rows: int = BAND_ROWS,
+    before_first_write=None,
 ) -> dict:
     """Write one year's EWDS file into `q` by latitude band and return its load record.
 
-    Everything about the file is checked before its first band is written; the land mask is
-    checked band by band, each before that band is written.
+    The stamps, the grid and the coordinates are checked before the first band is written.
+    The land mask is checked band by band, each before that band is written, so a file
+    refused there has its earlier bands in the store and no load record.
+    `before_first_write` is called once, after the first set of checks and before the
+    first band.
     """
     t_wall = time.time()
     n_rows, n_cols = grid_shape
@@ -848,8 +953,8 @@ def load_year_file(
         if not complete:
             log.info(
                 f"{year}: file ends at {times[-1].date()}, {len(times)} days. Accepted as "
-                "the product's last year (incomplete, to be requested again when the "
-                "product extends)"
+                "the product's last year and recorded as incomplete. run with "
+                "--refresh-incomplete requests it again once the product has moved on"
             )
         t0 = int((times[0] - EPOCH).days - time_axis[0])
         if t0 < 0 or t0 + len(times) > len(time_axis):
@@ -871,6 +976,8 @@ def load_year_file(
                 f"{year}: file coordinates differ from the index coordinates at the land cells"
             )
         v.set_auto_mask(False)
+        if before_first_write:
+            before_first_write()
         for r0 in range(0, n_rows, band_rows):
             r1 = min(r0 + band_rows, n_rows)
             c0, c1 = int(row_start[r0]), int(row_start[r1])
@@ -912,9 +1019,19 @@ def load_year_file(
 
 
 def cmd_load(
-    storage, version: Version, years: list[int], short_year: int | None = None
+    storage,
+    version: Version,
+    years: list[int],
+    short_year: int | None = None,
+    replace=(),
 ) -> None:
-    """Load years from bronze into the store. `short_year` is the one year allowed to end early."""
+    """Load years from bronze into the store. `short_year` is the one year allowed to end early.
+
+    A year that has a load record is skipped, unless it is in `replace`: then it is loaded
+    again over what is there. Its old record is removed only when the new file has passed
+    the checks made before the first write, and the new record is written last, so between
+    the two the year has no record and readers do not see it.
+    """
     check_years(version, years)
     idx = load_index(storage)
     root = zarr.open_group(storage.zarr_store(), mode="r+")
@@ -926,9 +1043,14 @@ def cmd_load(
         raise RuntimeError("store time axis is not consecutive days")
     for y in years:
         loaded = loaded_years(storage)
-        if str(y) in loaded:
+        if str(y) in loaded and y not in replace:
             log.info(f"{y}: already loaded ({loaded[str(y)]['loaded_at']}), skipping")
             continue
+        _check_no_hole(loaded, [y])
+        record = f"q.zarr/_loaded/{y}.json"
+        drop_old_record = (
+            (lambda record=record: storage.delete(record)) if str(y) in loaded else None
+        )
         # from local disk, not memory: the yearly file held in RAM for the whole load,
         # beside the Spark driver, was most of what hung a 14 GB node
         with storage.on_disk(version.bronze(y)) as nc_path:
@@ -940,10 +1062,9 @@ def cmd_load(
                 idx,
                 may_end_early=(y == short_year),
                 grid_shape=version.grid_shape,
+                before_first_write=drop_old_record,
             )
-        storage.write_bytes(
-            f"q.zarr/_loaded/{y}.json", json.dumps(rec, indent=1).encode()
-        )
+        storage.write_bytes(record, json.dumps(rec, indent=1).encode())
         # derived from the records, never hand-merged
         q.attrs["years_loaded"] = loaded_years(storage)
         log.info(f"{y}: loaded in {rec['seconds']} s, peak rss {rec['peak_rss_gb']} GB")
@@ -1046,6 +1167,15 @@ def _parser() -> argparse.ArgumentParser:
         parents=[common, years, short],
         help="the pipeline: request, stream to bronze, load, record; rerun to resume",
     )
+    run.add_argument(
+        "--refresh-incomplete",
+        nargs="?",
+        const=True,
+        default=False,
+        type=_flag,
+        help="Request again, with a new request, the years in the range that were "
+        "loaded short (complete: false), and load them over what is there",
+    )
     for sp in (fetch, run):
         sp.add_argument(
             "--href",
@@ -1139,6 +1269,7 @@ def main(argv=None) -> int:
             allow_short_last=a.allow_short_last_year,
             max_queued=a.max_queued,
             protected_utc=a.protected_hours,
+            refresh_incomplete=a.refresh_incomplete,
         )
     elif a.cmd == "status":
         cmd_status(storage, version, years)

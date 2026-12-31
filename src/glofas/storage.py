@@ -48,6 +48,10 @@ class LocalStorage:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
 
+    def delete(self, name: str) -> None:
+        """Remove one file. Raises if it is not there."""
+        self._path(name).unlink()
+
     def list_sizes(self, folder: str) -> dict[str, int]:
         """File name -> size for the files directly inside `folder`."""
         path = self._path(folder)
@@ -129,6 +133,10 @@ class AzureStorage:
 
     def write_bytes(self, name: str, data: bytes) -> None:
         self._blob(name, write=True).upload_blob(data, overwrite=True)
+
+    def delete(self, name: str) -> None:
+        """Remove one file. Raises if it is not there."""
+        self._blob(name, write=True).delete_blob()
 
     def list_sizes(self, folder: str) -> dict[str, int]:
         start = f"{self.prefix}/{folder}/"

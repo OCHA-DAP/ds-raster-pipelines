@@ -269,6 +269,11 @@ resources:
         # stops before 1 January. It is then recorded as incomplete.
         - name: allow_short_last_year
           default: "false"
+        # "true" to request again the years in the range that were loaded short,
+        # and load them over what is there. The year after a short year is not
+        # loaded until the short year is complete.
+        - name: refresh_incomplete
+          default: "false"
 
       job_clusters:
         - job_cluster_key: main
@@ -357,6 +362,8 @@ resources:
               - "{{job.parameters.end_year}}"
               - --allow-short-last-year
               - "{{job.parameters.allow_short_last_year}}"
+              - --refresh-incomplete
+              - "{{job.parameters.refresh_incomplete}}"
               - --poll
               - "120"
           libraries: *glofas_libraries
