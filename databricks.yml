@@ -489,10 +489,10 @@ resources:
             # in memory, and its zip and the two files in it need about 50 GB
             # of disk; the 14 GB node of the other jobs cannot hold it.
             node_type_id: "Standard_E8ads_v5"
-            # Not a spot machine: a start date takes about two hours from
-            # request to record, and an eviction would throw the load away.
-            azure_attributes:
-              availability: ON_DEMAND_AZURE
+            # A spot machine when one is to be had, as the policy's default is. An
+            # eviction costs one load at most (under an hour): the request stays
+            # at Copernicus or its zip is already in bronze, and the next run
+            # carries on from the records.
             data_security_mode: SINGLE_USER
             cluster_log_conf:
               dbfs:
