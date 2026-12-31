@@ -16,8 +16,40 @@ EWDS_URL = "https://ewds.climate.copernicus.eu/api"
 DATASET = "cems-glofas-historical"
 
 
-def ewds_key() -> str:
-    """The Copernicus key: CDSAPI_KEY in the environment (Databricks jobs), else ~/.cdsapirc."""
+def secret_key(ref: str) -> str:
+    """A Copernicus key kept as a Databricks secret, given as 'scope/name'.
+
+    For a run that must not use the team's shared key. The secret is read when the run
+    starts, on the cluster. Anything that stops it being read is an error: falling back
+    to the shared key would put the run's requests in the queue it was meant to stay
+    out of.
+    """
+    scope, _, name = ref.partition("/")
+    if not scope or not name or "/" in name:
+        raise ValueError(f"expected a secret as scope/name, got {ref!r}")
+    try:
+        from databricks.sdk.runtime import dbutils
+    except ImportError as e:
+        raise OSError(
+            f"the key secret {ref!r} is a Databricks secret and can only be read on a "
+            "Databricks cluster"
+        ) from e
+    # a key pasted into the secret often carries a newline
+    key = dbutils.secrets.get(scope, name).strip()
+    if not key:
+        raise OSError(f"the Databricks secret {ref!r} is empty")
+    return key
+
+
+def ewds_key(secret: str | None = None) -> str:
+    """The Copernicus key.
+
+    With `secret` ('scope/name'), that Databricks secret and nothing else. Without it,
+    the team's shared key: CDSAPI_KEY in the environment (Databricks jobs), else
+    ~/.cdsapirc.
+    """
+    if secret:
+        return secret_key(secret)
     if os.environ.get("CDSAPI_KEY"):
         return os.environ["CDSAPI_KEY"]
     rc = os.path.expanduser("~/.cdsapirc")

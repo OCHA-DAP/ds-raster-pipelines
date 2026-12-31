@@ -78,8 +78,11 @@ def year_values(stamps, land=LAND):
     return np.where(land[None], values, np.nan).astype("float32")
 
 
-def write_year_file(path, stamps, values=None, lat=LAT, lon=LON):
-    """A yearly file with the names and encoding of the EWDS netCDF."""
+def write_year_file(path, stamps, values=None, lat=LAT, lon=LON, label=None):
+    """A yearly file with the names and encoding of the EWDS netCDF.
+
+    `label` is the GloFAS version EWDS writes on the variable (GRIB_configuration).
+    """
     values = year_values(stamps) if values is None else values
     path.parent.mkdir(parents=True, exist_ok=True)
     with netCDF4.Dataset(path, "w") as nc:
@@ -99,6 +102,8 @@ def write_year_file(path, stamps, values=None, lat=LAT, lon=LON):
             fill_value=np.nan,
         )
         q[:] = values
+        if label is not None:
+            q.GRIB_configuration = label
     return path
 
 

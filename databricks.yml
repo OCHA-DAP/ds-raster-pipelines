@@ -274,22 +274,33 @@ resources:
         # loaded until the short year is complete.
         - name: refresh_incomplete
           default: "false"
-        # Each file is compared with the other GloFAS version's store before it
-        # is loaded, because nothing else tells a v4 file from a v5 file. "true"
-        # only for years that store does not hold, where there is nothing to
-        # compare with.
+        # Each file's version is checked by its own label, then by comparing it
+        # with the other GloFAS version's store. "true" skips the comparison;
+        # it is only needed for a file with no label and no store to compare
+        # with. A file labelled as another version is refused in any case.
         - name: skip_version_check
           default: "false"
+        # The Copernicus key. Empty: the team's shared key, which the cluster
+        # policy injects as CDSAPI_KEY. Or a Databricks secret as scope/name
+        # holding another key; the run stops if it cannot read it, and never
+        # falls back to the shared key.
+        - name: key_secret
+          default: ""
+        # UTC hours in which no request is made, because monitoring jobs need
+        # the shared key then. "none" only for a run on another key.
+        - name: protected_hours
+          default: "09:30-16:00"
 
       job_clusters:
         - job_cluster_key: main
           new_cluster:
             # The same single-node policy as the jobs above; it injects the blob
-            # tokens and the Copernicus key (CDSAPI_KEY) the run uses. That key
-            # is shared: the run keeps at most two requests at Copernicus at a
-            # time (--max-queued), so others on the key wait behind those two,
-            # and makes none between 09:30 and 16:00 UTC (--protected-hours),
-            # when monitoring jobs need the key.
+            # tokens and the Copernicus key (CDSAPI_KEY) the run uses unless
+            # key_secret names another. That key is shared: the run keeps at
+            # most two requests at Copernicus at a time (--max-queued), so
+            # others on the key wait behind those two, and makes none between
+            # 09:30 and 16:00 UTC (--protected-hours), when monitoring jobs
+            # need the key.
             policy_id: "0017962FF5D1E3B9"
             apply_policy_default_values: true
             # 17.3 LTS, not the 18.x of the jobs above: it is the runtime the v4
@@ -372,6 +383,10 @@ resources:
               - "{{job.parameters.refresh_incomplete}}"
               - --skip-version-check
               - "{{job.parameters.skip_version_check}}"
+              - --key-secret
+              - "{{job.parameters.key_secret}}"
+              - --protected-hours
+              - "{{job.parameters.protected_hours}}"
               - --poll
               - "120"
           libraries: *glofas_libraries

@@ -6,7 +6,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from tiny_glofas import TEST_VERSION
+from tiny_glofas import TEST_VERSION, write_static
 
 from src.glofas import mirror
 from src.glofas.storage import AzureStorage, LocalStorage
@@ -190,6 +190,51 @@ def test_main_runs_a_command_on_local_storage(tmp_path):
 
 
 # ---------------------------------------------------------------- the job's libraries
+def test_run_uses_the_key_it_is_given(monkeypatch, tmp_path):
+    """`--key-secret` has to reach the Copernicus client. Left empty, as the job
+    passes it by default, it means the shared key."""
+    used = []
+
+    class Stop(Exception):
+        pass
+
+    def ewds_key(secret=None):
+        used.append(secret)
+        raise Stop
+
+    monkeypatch.setattr(mirror, "ewds_key", ewds_key)
+    storage = LocalStorage(tmp_path, TEST_VERSION.prefix)
+    write_static(storage)
+    mirror.cmd_static(storage, TEST_VERSION)
+    mirror.cmd_init(storage, TEST_VERSION)
+    monkeypatch.setitem(mirror.VERSIONS, "vtest", TEST_VERSION)
+    run = ["run", "--version", "vtest", "--local-dir", str(tmp_path)]
+    run += ["--start-year", "2000", "--end-year", "2000", "--protected-hours", "none"]
+    for given, expected in (
+        (["--key-secret", "backfill/cdsapi-key"], "backfill/cdsapi-key"),
+        (["--key-secret", ""], None),
+        ([], None),
+    ):
+        with pytest.raises(Stop):
+            mirror.main(run + given)
+        assert used[-1] == expected
+
+
+def test_job_passes_the_key_and_the_protected_hours_to_the_run():
+    """Both are job parameters, so a run on another key can be started from the
+    Databricks page without editing the job."""
+    bundle = (REPO / "databricks.yml").read_text()
+    job = bundle.split("glofas_reanalysis_mirror:", 1)[1]
+    for flag, parameter in (
+        ("--key-secret", "key_secret"),
+        ("--protected-hours", "protected_hours"),
+    ):
+        assert f"- name: {parameter}" in job
+        assert re.search(
+            rf'- {flag}\s+- "{{{{job\.parameters\.{parameter}}}}}"', job
+        ), flag
+
+
 def test_job_installs_the_versions_in_the_lock_file():
     """The Databricks job lists its own libraries. They are the versions CI
     tests (uv.lock); this fails when one is bumped without the other."""
