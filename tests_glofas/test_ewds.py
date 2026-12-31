@@ -7,6 +7,8 @@ tests count the calls. Nothing is sent to Copernicus.
 """
 
 import json
+import sys
+import types
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -230,3 +232,60 @@ def test_only_a_whole_year_of_the_whole_globe_is_the_mirrors_request():
     assert reanalysis_year({**mine, "product_type": "intermediate"}) is None
     assert reanalysis_year({**mine, "month": ["12"]}) is None
     assert reanalysis_year({"year": ["2001"]}) is None
+
+
+# ---------------------------------------------------------------- which key
+class FakeSecrets:
+    def __init__(self, values):
+        self.values = values
+        self.asked = []
+
+    def get(self, scope, name):
+        self.asked.append((scope, name))
+        if (scope, name) not in self.values:
+            raise RuntimeError(
+                f"Secret does not exist with scope: {scope} and key: {name}"
+            )
+        return self.values[(scope, name)]
+
+
+def _on_a_cluster(monkeypatch, values):
+    """Make `from databricks.sdk.runtime import dbutils` give a stand-in."""
+    secrets = FakeSecrets(values)
+    runtime = types.ModuleType("databricks.sdk.runtime")
+    runtime.dbutils = types.SimpleNamespace(secrets=secrets)
+    for name in ("databricks", "databricks.sdk"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "databricks.sdk.runtime", runtime)
+    return secrets
+
+
+def test_key_from_a_secret_is_used_in_place_of_the_shared_key(monkeypatch):
+    monkeypatch.setenv("CDSAPI_KEY", "shared")
+    secrets = _on_a_cluster(monkeypatch, {("backfill", "cdsapi-key"): "own"})
+    assert ewds.ewds_key("backfill/cdsapi-key") == "own"
+    assert secrets.asked == [("backfill", "cdsapi-key")]
+    assert ewds.ewds_key() == "shared"
+
+
+def test_missing_secret_never_falls_back_to_the_shared_key(monkeypatch):
+    """A run given its own key was meant to stay out of the shared key's queue.
+    If the secret is gone, misnamed or empty, using the shared key in silence
+    would put days of requests in front of the monitoring jobs."""
+    monkeypatch.setenv("CDSAPI_KEY", "shared")
+    _on_a_cluster(monkeypatch, {("backfill", "empty"): ""})
+    with pytest.raises(RuntimeError, match="Secret does not exist"):
+        ewds.ewds_key("backfill/cdsapi-key")
+    with pytest.raises(OSError, match="is empty"):
+        ewds.ewds_key("backfill/empty")
+    for bad in ("backfill", "/name", "backfill/", "a/b/c"):
+        with pytest.raises(ValueError, match="scope/name"):
+            ewds.ewds_key(bad)
+
+
+def test_secret_off_a_cluster_is_an_error(monkeypatch):
+    """On a laptop there is no Databricks secret store to read."""
+    monkeypatch.setenv("CDSAPI_KEY", "shared")
+    monkeypatch.setitem(sys.modules, "databricks.sdk.runtime", None)
+    with pytest.raises(OSError, match="only be read on a Databricks cluster"):
+        ewds.ewds_key("backfill/cdsapi-key")

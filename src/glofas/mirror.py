@@ -593,6 +593,7 @@ def cmd_run(
     protected_utc: tuple[dt.time, dt.time] | None = None,
     refresh_incomplete: bool = False,
     skip_version_check: bool = False,
+    key_secret: str | None = None,
     ewds=None,
 ) -> None:
     """One pass per year, every step skipped when its ledger says it is done, so a stopped or
@@ -627,7 +628,9 @@ def cmd_run(
     with its own request. The year after a short year is not loaded until the short year
     is complete: it would leave days missing between them.
 
-    `href` streams a result link EWDS already holds (one year). `ewds` is the client to use; by
+    `href` streams a result link EWDS already holds (one year). `key_secret` ('scope/name') is a Databricks secret
+    holding the Copernicus key to use in place of the shared team key. `ewds` is the client
+    to use; by
     default one is made from the key in the environment.
     """
     check_years(version, years)
@@ -713,7 +716,15 @@ def cmd_run(
     waiting: list[int] = []  # not requested yet
     if need:
         if ewds is None:
-            ewds = Ewds(ewds_key())
+            log.info(
+                "Copernicus key: "
+                + (
+                    f"Databricks secret {key_secret}"
+                    if key_secret
+                    else "the shared team key (CDSAPI_KEY or ~/.cdsapirc)"
+                )
+            )
+            ewds = Ewds(ewds_key(key_secret))
         for y in need:
             # a year with a request in the ledger is already at EWDS: it is polled, not counted
             # against max_queued, so an interrupted run picks up exactly where it stopped.
@@ -1342,6 +1353,13 @@ def _parser() -> argparse.ArgumentParser:
             help="requests kept at EWDS at a time; others on the same key wait behind these",
         )
         sp.add_argument(
+            "--key-secret",
+            default=None,
+            metavar="SCOPE/NAME",
+            help="Databricks secret holding the Copernicus key to use, in place of the "
+            "shared team key. The run stops if it cannot be read. Empty means the shared key",
+        )
+        sp.add_argument(
             "--protected-hours",
             type=_hours,
             default=_hours(PROTECTED_UTC),
@@ -1401,6 +1419,7 @@ def main(argv=None) -> int:
             ewds_timeout_h=a.ewds_timeout_h,
             max_queued=a.max_queued,
             protected_utc=a.protected_hours,
+            key_secret=a.key_secret or None,
         )
     elif a.cmd == "load":
         cmd_load(
@@ -1423,6 +1442,7 @@ def main(argv=None) -> int:
             protected_utc=a.protected_hours,
             refresh_incomplete=a.refresh_incomplete,
             skip_version_check=a.skip_version_check,
+            key_secret=a.key_secret or None,
         )
     elif a.cmd == "status":
         cmd_status(storage, version, years)
