@@ -34,7 +34,8 @@ def secret_key(ref: str) -> str:
             f"the key secret {ref!r} is a Databricks secret and can only be read on a "
             "Databricks cluster"
         ) from e
-    key = dbutils.secrets.get(scope, name)
+    # a key pasted into the secret often carries a newline
+    key = dbutils.secrets.get(scope, name).strip()
     if not key:
         raise OSError(f"the Databricks secret {ref!r} is empty")
     return key

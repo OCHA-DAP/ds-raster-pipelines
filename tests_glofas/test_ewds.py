@@ -262,7 +262,8 @@ def _on_a_cluster(monkeypatch, values):
 
 def test_key_from_a_secret_is_used_in_place_of_the_shared_key(monkeypatch):
     monkeypatch.setenv("CDSAPI_KEY", "shared")
-    secrets = _on_a_cluster(monkeypatch, {("backfill", "cdsapi-key"): "own"})
+    # stored from a clipboard, with the newline that came along
+    secrets = _on_a_cluster(monkeypatch, {("backfill", "cdsapi-key"): "own\n"})
     assert ewds.ewds_key("backfill/cdsapi-key") == "own"
     assert secrets.asked == [("backfill", "cdsapi-key")]
     assert ewds.ewds_key() == "shared"
@@ -273,7 +274,7 @@ def test_missing_secret_never_falls_back_to_the_shared_key(monkeypatch):
     If the secret is gone, misnamed or empty, using the shared key in silence
     would put days of requests in front of the monitoring jobs."""
     monkeypatch.setenv("CDSAPI_KEY", "shared")
-    _on_a_cluster(monkeypatch, {("backfill", "empty"): ""})
+    _on_a_cluster(monkeypatch, {("backfill", "empty"): " \n"})
     with pytest.raises(RuntimeError, match="Secret does not exist"):
         ewds.ewds_key("backfill/cdsapi-key")
     with pytest.raises(OSError, match="is empty"):
