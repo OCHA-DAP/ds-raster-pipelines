@@ -897,6 +897,9 @@ def cmd_run(
                         _save_jobs(storage, jobs)
                     del pending[y]
                     progressed = True
+                    # back to the top before loading: a place at EWDS is free now, and
+                    # the next request should be running there while this year loads
+                    break
                 elif status in _DEAD:
                     again(
                         y,
