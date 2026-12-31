@@ -274,10 +274,10 @@ resources:
         # loaded until the short year is complete.
         - name: refresh_incomplete
           default: "false"
-        # Each file is compared with the other GloFAS version's store before it
-        # is loaded, because nothing else tells a v4 file from a v5 file. "true"
-        # only for years that store does not hold, where there is nothing to
-        # compare with.
+        # Each file's version is checked by its own label, then by comparing it
+        # with the other GloFAS version's store. "true" skips the comparison;
+        # it is only needed for a file with no label and no store to compare
+        # with. A file labelled as another version is refused in any case.
         - name: skip_version_check
           default: "false"
         # The Copernicus key. Empty: the team's shared key, which the cluster

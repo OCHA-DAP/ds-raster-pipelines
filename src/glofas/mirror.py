@@ -63,7 +63,7 @@ import requests
 import zarr
 from zarr.codecs import BloscCodec
 
-from .ewds import Ewds, ewds_key, reanalysis_request, reanalysis_year
+from .ewds import DATASET, Ewds, ewds_key, reanalysis_request, reanalysis_year
 from .storage import AzureStorage, LocalStorage
 
 log = logging.getLogger(__name__)
@@ -103,6 +103,8 @@ class Version:
     # The version a file could be mistaken for: same grid, cells, variable and stamps.
     # A year's file is compared with that version's store before it is loaded.
     other: str | None = None
+    # What EWDS writes in a file of this version (GRIB_configuration)
+    file_label: str | None = None
     grid_shape: tuple[int, int] = GRID_SHAPE
 
     @property
@@ -134,6 +136,7 @@ VERSIONS = {
         time_start=pd.Timestamp("1979-01-02"),
         time_end=pd.Timestamp("2026-01-01"),
         other="v5",
+        file_label="v4.0",
     ),
     # v5 starts on 1 January 1980, so its first stamp is 2 January 1980. The axis runs
     # past the present on purpose: unloaded days cost nothing to store, the load
@@ -148,6 +151,7 @@ VERSIONS = {
         time_start=pd.Timestamp("1980-01-02"),
         time_end=pd.Timestamp("2031-01-01"),
         other="v4",
+        file_label="v5.0",
     ),
 }
 
@@ -291,8 +295,65 @@ def load_index(storage) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------- init: the empty store
+def describe_store(root, version: Version) -> list[str]:
+    """Write what the store is on the store itself: metadata only, never data.
+
+    A reader who has only the Zarr store, without this repo, should be able to tell what
+    it holds, where it came from and under what licence, and which arrays are the cells'
+    coordinates. Only attributes that are missing or different are written, so running it
+    again changes nothing. Returns the names of what was changed.
+    """
+    wanted = {
+        "": {
+            "title": f"GloFAS {version.name} consolidated reanalysis: daily river "
+            "discharge at every land cell",
+            "summary": "A mirror of the Copernicus Emergency Management Service GloFAS "
+            "historical simulation, rearranged as (cell, time) so that a cell's whole "
+            "record is one small read. Values are as served, not altered.",
+            "glofas_version": version.name,
+            "source": f"Copernicus Early Warning Data Store, {DATASET}, system_version "
+            f"{version.system_version}, product_type consolidated",
+            "references": f"https://ewds.climate.copernicus.eu/datasets/{DATASET}",
+            "institution": "Data: European Centre for Medium-Range Weather Forecasts, for "
+            "the Copernicus Emergency Management Service. Mirror: OCHA Centre for "
+            "Humanitarian Data",
+            "license": "CEMS-FLOODS datasets licence",
+            "loaded_years": "one record per loaded year under _loaded/; a day is "
+            "loaded only if its year has a record",
+        },
+        "q": {
+            "standard_name": "water_volume_transport_in_river_channel",
+            "coordinates": "lat lon uparea_km2",
+        },
+        "lat": {
+            "standard_name": "latitude",
+            "long_name": "latitude of the cell centre",
+            "units": "degrees_north",
+        },
+        "lon": {
+            "standard_name": "longitude",
+            "long_name": "longitude of the cell centre",
+            "units": "degrees_east",
+        },
+        "uparea_km2": {"long_name": "upstream area of the cell", "units": "km2"},
+        "time": {
+            "standard_name": "time",
+            "long_name": "end of the 24 h window the value is the mean of",
+        },
+    }
+    changed = []
+    for name, attrs in wanted.items():
+        node = root[name] if name else root
+        new = {k: v for k, v in attrs.items() if node.attrs.get(k) != v}
+        if new:
+            node.attrs.update(new)
+            changed.append(name or "the store")
+    return changed
+
+
 def cmd_init(storage, version: Version) -> None:
-    """Create the empty store. A store of the expected shape is left alone; any other is an error."""
+    """Create the empty store. A store of the expected shape keeps its data and only gets
+    any description it lacks (see describe_store); any other shape is an error."""
     idx = load_index(storage)
     n = len(idx)
     times = pd.date_range(version.time_start, version.time_end, freq="D")
@@ -303,8 +364,14 @@ def cmd_init(storage, version: Version) -> None:
         existing = None
     if existing is not None:
         if existing["q"].shape == (n, len(times)):
+            changed = describe_store(zarr.open_group(store, mode="r+"), version)
             log.info(
-                f"q.zarr already exists with q {existing['q'].shape}, nothing to do"
+                f"q.zarr already exists with q {existing['q'].shape}, "
+                + (
+                    f"description added to {', '.join(changed)}"
+                    if changed
+                    else "nothing to do"
+                )
             )
             return
         raise RuntimeError(
@@ -361,6 +428,7 @@ def cmd_init(storage, version: Version) -> None:
         dimension_names=("cell",),
         chunks=(2**20,),
     )
+    describe_store(root, version)
     log.info(
         f"q.zarr created: q {q.shape}, shards {q.shards}, chunks {q.chunks}, "
         f"time {times[0].date()}..{times[-1].date()}"
@@ -1066,6 +1134,12 @@ def load_year_file(
 
 
 VERSION_CHECK_CELLS = 10
+# The attribute of the discharge variable in which EWDS writes the GloFAS version
+FILE_LABEL = "GRIB_configuration"
+
+
+class _CannotCompare(Exception):
+    """The other version's store cannot be compared with: `why` says which state it is in."""
 
 
 def check_file_version(
@@ -1078,37 +1152,84 @@ def check_file_version(
     skip: bool = False,
     versions: dict | None = None,
 ) -> dict:
-    """Refuse a file that holds the other GloFAS version's data.
+    """Refuse a file that holds another GloFAS version's data.
 
-    Nothing in a year's file says which version it is: v4 and v5 share the grid, the
-    cells, the variable and the stamps, and EWDS has served one version under the other's
-    name. So the file is compared with the other version's store, at the cells with the
-    largest upstream area, on the days both hold. Two versions do not agree on every day
-    of a year at any of those cells, so a file that does, at even one, is refused.
+    v4 and v5 share the grid, the cells, the variable and the stamps, and EWDS has served
+    one version under the other's name. Two things tell them apart:
 
-    The other store may not exist, or may not hold the year. Then the check cannot be
-    made, and that is an error unless `skip` says to load without it. Returns what was
-    done, for the load record.
+    1. The file's own label. EWDS writes the GloFAS version on the discharge variable
+       (`GRIB_configuration`: "v4.0", "v5.0"). A label that is not the version asked for
+       refuses the file, always.
+    2. The data. The file is compared with the other version's store, at the cells with
+       the largest upstream area, on the days both hold. Two versions do not agree on
+       every day of a year at any of those cells, so a file that does, at even one, is
+       refused.
+
+    The other store may not exist, or may not hold the year. A file whose label is right
+    is then loaded on the label alone. A file with no label could not be checked at all,
+    and that is an error unless `skip` says to load it anyway. Returns what was found,
+    for the load record.
     """
-    if version.other is None:
-        return {"done": False, "why": "no other version to mistake this one for"}
-    if skip:
-        log.warning(f"{year}: loading without checking that the file is {version.name}")
-        return {"done": False, "why": "skipped on request"}
-    other = (versions or VERSIONS)[version.other]
-    there = storage.sibling(other.prefix)
-    cannot = (
-        f"{year}: cannot check that this file is {version.name} and not {other.name}: "
-        "{why}. --skip-version-check loads it without that check."
+    label = (
+        str(variable.getncattr(FILE_LABEL))
+        if FILE_LABEL in variable.ncattrs()
+        else None
     )
+    if label is not None and version.file_label is not None:
+        if label != version.file_label:
+            raise ValueError(
+                f"{year}: this file says it is GloFAS {label} ({FILE_LABEL}), and "
+                f"{version.file_label} ({version.system_version}) was asked for. Nothing "
+                "was written."
+            )
+    labelled = label is not None and version.file_label is not None
+    found = {"label": label}
+    if version.other is None:
+        return {
+            **found,
+            "done": False,
+            "why": "no other version to mistake this one for",
+        }
+    if skip:
+        log.warning(
+            f"{year}: not comparing the file with the other version's store, as asked"
+            + ("" if labelled else f". The file has no {FILE_LABEL} label either")
+        )
+        return {**found, "done": False, "why": "skipped on request"}
+    other = (versions or VERSIONS)[version.other]
+    try:
+        return {
+            **found,
+            **_compare_with_other_store(variable, times, year, idx, other, storage),
+        }
+    except _CannotCompare as e:
+        if labelled:
+            log.info(
+                f"{year}: not compared with the {other.name} store ({e}). Loaded on the "
+                f"file's own label, {label}"
+            )
+            return {**found, "done": False, "why": str(e)}
+        raise RuntimeError(
+            f"{year}: cannot check that this file is {version.name} and not {other.name}: "
+            f"it has no {FILE_LABEL} label, and {e}. --skip-version-check loads it "
+            "without a check."
+        ) from e
+
+
+def _compare_with_other_store(
+    variable,
+    times: pd.DatetimeIndex,
+    year: int,
+    idx: pd.DataFrame,
+    other: Version,
+    storage,
+) -> dict:
+    """Compare a year's file with another version's store; see check_file_version."""
+    there = storage.sibling(other.prefix)
     if not there.size("q.zarr/zarr.json"):
-        raise RuntimeError(
-            cannot.format(why=f"there is no {other.name} store in {there.description}")
-        )
+        raise _CannotCompare(f"there is no {other.name} store in {there.description}")
     if not there.size(f"q.zarr/_loaded/{year}.json"):
-        raise RuntimeError(
-            cannot.format(why=f"the {other.name} store does not hold {year}")
-        )
+        raise _CannotCompare(f"the {other.name} store does not hold {year}")
     record = json.loads(there.read_bytes(f"q.zarr/_loaded/{year}.json"))
     root = zarr.open_group(there.zarr_store(read_only=True), mode="r")
     # positions in the index, which are the cell numbers of the store
@@ -1119,9 +1240,7 @@ def check_file_version(
         or not np.allclose(root["lat"][:][cells], at.lat.values, atol=1e-9)
         or not np.allclose(root["lon"][:][cells], at.lon.values, atol=1e-9)
     ):
-        raise RuntimeError(
-            cannot.format(why=f"the {other.name} store has other cells than this one")
-        )
+        raise _CannotCompare(f"the {other.name} store has other cells than this one")
     both = (times >= pd.Timestamp(record["first"])) & (
         times <= pd.Timestamp(record["last"])
     )
@@ -1133,10 +1252,9 @@ def check_file_version(
         equal += int(np.array_equal(mine, theirs[i], equal_nan=True))
     if equal:
         raise ValueError(
-            f"{year}: this file holds {other.name} data, not {version.name}: at "
-            f"{equal} of the {len(cells)} cells with the largest upstream area it equals "
-            f"the {other.name} store on every one of {int(both.sum())} days. "
-            f"{version.system_version} was asked for. Nothing was written."
+            f"{year}: this file holds {other.name} data: at {equal} of the {len(cells)} "
+            f"cells with the largest upstream area it equals the {other.name} store on "
+            f"every one of {int(both.sum())} days. Nothing was written."
         )
     return {
         "done": True,

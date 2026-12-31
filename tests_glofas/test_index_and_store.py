@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import zarr
-from tiny_glofas import AREA, LAT, LDD, LON, TEST_VERSION, write_static
+from tiny_glofas import AREA, LAT, LDD, LON, TEST_VERSION, put_bronze, write_static
 
 from src.glofas import mirror
 from src.glofas.ewds import reanalysis_request
@@ -186,6 +186,45 @@ def test_init_leaves_an_existing_store_alone(ready):
     q[0, 0] = 42.0
     mirror.cmd_init(ready, TEST_VERSION)  # a second init must not wipe it
     assert zarr.open_group(ready.zarr_store(), mode="r")["q"][0, 0] == 42.0
+
+
+def test_store_says_what_it_is(ready):
+    """Someone who has only the Zarr store, not this repo, must be able to tell
+    what it holds, where it came from, under what licence, and which arrays are
+    the cells' coordinates."""
+    root = zarr.open_group(ready.zarr_store(read_only=True), mode="r")
+    assert root.attrs["glofas_version"] == TEST_VERSION.name
+    assert TEST_VERSION.system_version in root.attrs["source"]
+    assert root.attrs["license"] == "CEMS-FLOODS datasets licence"
+    assert root["q"].attrs["units"] == "m3 s-1"
+    assert root["q"].attrs["coordinates"] == "lat lon uparea_km2"
+    assert root["lat"].attrs["units"] == "degrees_north"
+    assert root["lon"].attrs["units"] == "degrees_east"
+    assert root["uparea_km2"].attrs["units"] == "km2"
+    # what the reader relies on is unchanged
+    assert root["time"].attrs["units"] == "days since 1979-01-01"
+
+
+def test_init_describes_an_older_store_without_touching_its_data(ready):
+    """The v4 store was built before the description existed. A later init adds
+    it, keeps the data and the list of loaded years, and a third init changes
+    nothing."""
+    put_bronze(ready, 2000)
+    mirror.cmd_load(ready, TEST_VERSION, [2000])
+    root = zarr.open_group(ready.zarr_store(), mode="r+")
+    before = root["q"][:]
+    for name in ("title", "license", "source"):
+        del root.attrs[name]
+    del root["lat"].attrs["units"]
+
+    mirror.cmd_init(ready, TEST_VERSION)
+
+    root = zarr.open_group(ready.zarr_store(read_only=True), mode="r")
+    assert root.attrs["license"] == "CEMS-FLOODS datasets licence"
+    assert root["lat"].attrs["units"] == "degrees_north"
+    assert np.array_equal(root["q"][:], before, equal_nan=True)
+    assert list(root["q"].attrs["years_loaded"]) == ["2000"]
+    assert mirror.describe_store(root, TEST_VERSION) == []
 
 
 def test_init_refuses_a_store_of_another_shape(ready):

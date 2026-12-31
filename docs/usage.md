@@ -72,7 +72,7 @@ Commands:
   - `--protected-hours HH:MM-HH:MM`: UTC hours in which no request is made, because monitoring jobs need the key then (default 09:30-16:00). Requests made before are still collected. `none` makes requests at any hour.
   - `--ewds-timeout-h H`: a request that has been running for longer than this is dismissed and made again (default 6). One still waiting in the queue is left there.
   - `--allow-short-last-year`: accept an end year whose file stops before 1 January (the last year of the product). It is recorded as incomplete.
-  - `--skip-version-check`: load without comparing each file with the other GloFAS version's store. Without it, a year that store does not hold is refused, as is any year when that store does not exist (as in `--mode local`).
+  - `--skip-version-check`: load without comparing each file with the other GloFAS version's store. A file that Copernicus labels as another version is refused in any case. The flag is only needed for a file that carries no version label and has no store to be compared with.
   - `--refresh-incomplete`: request again, with a new request, the years in the range that were loaded short, and load them over what is there. Without it a short year is left as it is. The year after a short year is refused until the short year is complete, because the missing days would sit in the middle of the loaded period.
   - `--href URL`: use a result link Copernicus already holds, for one year, and request nothing.
 - `fetch`, `load`: the two halves of `run`.

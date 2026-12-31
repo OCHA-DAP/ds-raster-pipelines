@@ -28,10 +28,10 @@ from src.glofas import mirror
 from src.glofas.storage import LocalStorage
 
 VA = dataclasses.replace(
-    TEST_VERSION, name="va", system_version="version_a", other="vb"
+    TEST_VERSION, name="va", system_version="version_a", other="vb", file_label="va.0"
 )
 VB = dataclasses.replace(
-    TEST_VERSION, name="vb", system_version="version_b", other="va"
+    TEST_VERSION, name="vb", system_version="version_b", other="va", file_label="vb.0"
 )
 PAIR = {"va": VA, "vb": VB}
 REAL_VERSIONS = dict(mirror.VERSIONS)  # before the fixture below replaces them
@@ -50,11 +50,15 @@ def _ready(tmp_path, version):
     return storage
 
 
-def _put(storage, version, year, add=0.0, n_days=None):
-    """The year's file in bronze. `add` shifts every value, as another model version would."""
+def _put(storage, version, year, add=0.0, n_days=None, label=None):
+    """The year's file in bronze. `add` shifts every value, as another model version
+    would. `label` is the version the file says it is; by default it says nothing, as a
+    file from another source might."""
     stamps = year_stamps(year, n_days=n_days)
     values = year_values(stamps) + add
-    write_year_file(storage._path(version.bronze(year)), stamps, values=values)
+    write_year_file(
+        storage._path(version.bronze(year)), stamps, values=values, label=label
+    )
 
 
 @pytest.fixture
@@ -82,7 +86,7 @@ def test_file_that_equals_the_other_version_is_refused(a, b):
     """The file asked for as va is the vb file, byte for byte. It must not be
     loaded: the store would then say va and hold vb."""
     _put(a, VA, 2001)  # the same values as vb's 2001
-    with pytest.raises(ValueError, match="this file holds vb data, not va: at 10 of"):
+    with pytest.raises(ValueError, match="this file holds vb data: at 10 of"):
         mirror.cmd_load(a, VA, [2001])
     _nothing_written(a, 2001)
 
@@ -114,12 +118,58 @@ def test_file_that_differs_is_loaded_and_the_record_says_what_was_checked(a, b):
     assert record["system_version"] == "version_a"
     assert record["request_id"] == "req-9"
     assert record["version_check"] == {
+        "label": None,
         "done": True,
         "against": "vb",
         "cells": min(mirror.VERSION_CHECK_CELLS, int(LAND.sum())),
         "days": len(year_stamps(2001)),
         "cells_equal": 0,
     }
+
+
+def test_file_labelled_as_another_version_is_always_refused(a, b):
+    """EWDS writes the GloFAS version on the variable. A file that says it is
+    another version is refused whatever else is true: whether or not the data
+    looks different, whether or not there is a store to compare with, and
+    whether or not the comparison was switched off."""
+    _put(a, VA, 2001, add=1.0, label="vb.0")
+    with pytest.raises(ValueError, match="says it is GloFAS vb.0"):
+        mirror.cmd_load(a, VA, [2001])
+    with pytest.raises(ValueError, match="says it is GloFAS vb.0"):
+        mirror.cmd_load(a, VA, [2001], skip_version_check=True)
+    _put(a, VA, 2002, add=1.0, label="vb.0")  # vb holds no 2002 to compare with
+    with pytest.raises(ValueError, match="says it is GloFAS vb.0"):
+        mirror.cmd_load(a, VA, [2002])
+    _nothing_written(a, 2001)
+
+
+def test_rightly_labelled_file_loads_where_there_is_nothing_to_compare_with(a, b):
+    """The newest year exists in one version's store before the other's. With
+    the file's own label right, that year loads without being told to skip
+    anything, and the record says the comparison was not made and why."""
+    _put(a, VA, 2002, add=1.0, label="va.0")
+    mirror.cmd_load(a, VA, [2002])
+    assert mirror.loaded_years(a)["2002"]["version_check"] == {
+        "label": "va.0",
+        "done": False,
+        "why": "the vb store does not hold 2002",
+    }
+
+
+def test_right_label_does_not_excuse_the_other_versions_data(a, b):
+    """The label and the data are checked separately. A file labelled va whose
+    values are vb's is still refused."""
+    _put(a, VA, 2001, label="va.0")  # the same values as vb's 2001
+    with pytest.raises(ValueError, match="this file holds vb data"):
+        mirror.cmd_load(a, VA, [2001])
+    _nothing_written(a, 2001)
+
+
+def test_label_is_kept_in_the_load_record(a, b):
+    _put(a, VA, 2001, add=1.0, label="va.0")
+    mirror.cmd_load(a, VA, [2001])
+    check = mirror.loaded_years(a)["2001"]["version_check"]
+    assert check["label"] == "va.0" and check["done"] is True
 
 
 def test_only_the_days_both_hold_are_compared(a, tmp_path):
@@ -144,6 +194,7 @@ def test_no_other_store_is_an_error_unless_the_check_is_skipped(a):
 
     mirror.cmd_load(a, VA, [2001], skip_version_check=True)
     assert mirror.loaded_years(a)["2001"]["version_check"] == {
+        "label": None,
         "done": False,
         "why": "skipped on request",
     }
@@ -182,6 +233,9 @@ def test_version_with_no_other_is_loaded_and_says_so(ready):
 def test_v4_and_v5_name_each_other():
     """The real pair. A new version added without `other` would load unchecked."""
     assert REAL_VERSIONS["v4"].other == "v5" and REAL_VERSIONS["v5"].other == "v4"
+    # as read from the files EWDS served for 1980
+    assert REAL_VERSIONS["v4"].file_label == "v4.0"
+    assert REAL_VERSIONS["v5"].file_label == "v5.0"
 
 
 def test_skipping_the_check_has_to_be_asked_for():
