@@ -4,6 +4,7 @@ EWDS is replaced by a scripted stand-in. Every request made there holds a place
 in the queue of a key the whole team shares, so these tests count requests.
 """
 
+import datetime as dt
 import json
 
 import pytest
@@ -444,6 +445,113 @@ def test_request_that_only_just_started_running_is_not_dismissed(ready, tmp_path
     mirror.cmd_run(ready, TEST_VERSION, [2001], poll_s=0, ewds_timeout_h=6, ewds=ewds)
     assert ewds.dismissed == [] and ewds.submitted == []
     assert _loaded(ready) == ["2001"]
+
+
+class Clock:
+    """The time of day the run sees. Every wait between polls moves it on."""
+
+    def __init__(self, monkeypatch, start, step_minutes=30):
+        self.now = dt.datetime.fromisoformat(start).replace(tzinfo=dt.timezone.utc)
+        self.step = dt.timedelta(minutes=step_minutes)
+        monkeypatch.setattr(mirror, "_now", lambda: self.now)
+        monkeypatch.setattr(mirror.time, "sleep", self.sleep)
+
+    def sleep(self, seconds):
+        self.now += self.step
+
+
+MONITORING = (dt.time(9, 30), dt.time(16, 0))
+
+
+def test_no_request_is_made_in_the_protected_hours(ready, tmp_path, monkeypatch):
+    """Monitoring jobs ask the same key for the day's forecast between 10:00 and
+    16:00 UTC and give up if they wait too long. A run that is going at 09:30
+    stops asking, and asks again from 16:00."""
+    clock = Clock(monkeypatch, "2026-12-30T09:00:00")
+    ewds = FakeEwds({y: ["successful"] for y in (2000, 2001, 2002)}, tmp_path)
+    asked_at = []
+    real_submit = ewds.submit
+
+    def submit(request):
+        asked_at.append(clock.now.time())
+        clock.sleep(0)  # a request takes a while
+        return real_submit(request)
+
+    ewds.submit = submit
+    mirror.cmd_run(
+        ready,
+        TEST_VERSION,
+        [2000, 2001, 2002],
+        poll_s=0,
+        max_queued=1,
+        protected_utc=MONITORING,
+        ewds=ewds,
+    )
+    assert asked_at == [dt.time(9, 0), dt.time(16, 0), dt.time(16, 30)]
+    assert _loaded(ready) == ["2000", "2001", "2002"]
+
+
+def test_request_made_before_the_protected_hours_is_still_collected(
+    ready, tmp_path, monkeypatch
+):
+    """Holding back new requests must not strand one that is already there: its
+    result is collected and loaded at any hour."""
+    Clock(monkeypatch, "2026-12-30T12:00:00")
+    ewds = FakeEwds({}, tmp_path)
+    ewds.status["req-2001-early"] = "successful"
+    _old_request_in_ledger(ready, "req-2001-early")
+    mirror.cmd_run(
+        ready, TEST_VERSION, [2001], poll_s=0, protected_utc=MONITORING, ewds=ewds
+    )
+    assert ewds.submitted == []
+    assert _loaded(ready) == ["2001"]
+
+
+def test_failed_request_is_not_made_again_until_the_protected_hours_end(
+    ready, tmp_path, monkeypatch
+):
+    """Asking again is a request like any other, so it waits too."""
+    clock = Clock(monkeypatch, "2026-12-30T15:00:00")
+    ewds = FakeEwds({2001: ["successful"]}, tmp_path)
+    ewds.status["req-2001-failed"] = "failed"
+    _old_request_in_ledger(ready, "req-2001-failed")
+    asked_at = []
+    real_submit = ewds.submit
+    ewds.submit = lambda request: (
+        asked_at.append(clock.now.time()),
+        real_submit(request),
+    )[1]
+    mirror.cmd_run(
+        ready, TEST_VERSION, [2001], poll_s=0, protected_utc=MONITORING, ewds=ewds
+    )
+    assert asked_at == [dt.time(16, 0)]
+    assert _ledger(ready)["2001"]["attempts"] == 2
+
+
+def test_too_many_requests_stops_the_run_at_once_in_the_protected_hours(
+    ready, tmp_path, monkeypatch
+):
+    """The run must not sit through the protected hours only to fail when they end."""
+    clock = Clock(monkeypatch, "2026-12-30T10:00:00")
+    ewds = FakeEwds({}, tmp_path)
+    ewds.status["req-2001-failed"] = "failed"
+    ready.write_bytes(
+        "bronze/_jobs.json",
+        json.dumps(
+            {
+                "2001": {
+                    "request_id": "req-2001-failed",
+                    "submitted": None,
+                    "attempts": 3,
+                }
+            }
+        ).encode(),
+    )
+    with pytest.raises(RuntimeError, match="3 requests have already been made"):
+        mirror.cmd_run(
+            ready, TEST_VERSION, [2001], poll_s=0, protected_utc=MONITORING, ewds=ewds
+        )
+    assert clock.now.time() == dt.time(10, 0)
 
 
 def test_only_the_last_year_of_a_run_may_end_early(ready, tmp_path):

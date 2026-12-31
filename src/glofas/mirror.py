@@ -384,12 +384,9 @@ def _ledger_entry(jobs: dict, year: int) -> dict | None:
     return e
 
 
-def _submit(ewds, storage, version: Version, jobs: dict, year: int, why: str) -> dict:
-    """Queue a request for the year and write it to the ledger before anything else happens.
-
-    Stops at MAX_ATTEMPTS requests for one year, whatever the reason for asking again: every
-    request holds a place in the key's queue.
-    """
+def _check_attempts(jobs: dict, year: int, why: str) -> None:
+    """Stop at MAX_ATTEMPTS requests for one year, whatever the reason for asking again:
+    every request holds a place in the key's queue."""
     prev = _ledger_entry(jobs, year)
     if prev and prev["attempts"] >= MAX_ATTEMPTS:
         raise RuntimeError(
@@ -397,6 +394,12 @@ def _submit(ewds, storage, version: Version, jobs: dict, year: int, why: str) ->
             f"already been made for this year, the last one {prev['request_id']}. Look at "
             "it on the EWDS site, then remove the year from bronze/_jobs.json to start over."
         )
+
+
+def _submit(ewds, storage, version: Version, jobs: dict, year: int, why: str) -> dict:
+    """Queue a request for the year and write it to the ledger before anything else happens."""
+    _check_attempts(jobs, year, why)
+    prev = _ledger_entry(jobs, year)
     request_id = ewds.submit(reanalysis_request(version.system_version, year))
     jobs[str(year)] = {
         "request_id": request_id,
@@ -532,6 +535,7 @@ def cmd_run(
     ewds_timeout_h: float = 6.0,
     allow_short_last: bool = False,
     max_queued: int = 2,
+    protected_utc: tuple[dt.time, dt.time] | None = None,
     ewds=None,
 ) -> None:
     """One pass per year, every step skipped when its ledger says it is done, so a stopped or
@@ -551,8 +555,11 @@ def cmd_run(
     includes requests of other runs, of other years and of the other GloFAS version, and
     requests the ledger lost (see _adopt_lost_requests). EWDS runs one request per key at a
     time, so two keeps it busy while a finished year is loaded, and anyone else using the
-    same key waits behind two requests at most, not behind the whole backfill. `href`
-    streams a result link EWDS already holds (one year). `ewds` is the client to use; by
+    same key waits behind two requests at most, not behind the whole backfill.
+
+    Between the two times of `protected_utc` no request is made, new or again: those are
+    the hours in which monitoring jobs need the key. Requests made before are still polled
+    and collected. `href` streams a result link EWDS already holds (one year). `ewds` is the client to use; by
     default one is made from the key in the environment.
     """
     check_years(version, years)
@@ -584,6 +591,17 @@ def cmd_run(
             log.info(f"{y}: already in bronze")
     pending: dict[int, dict] = {}  # requested, not yet in bronze
     slow: set[str] = set()  # requests already reported as slow
+    why: dict[int, str] = {}  # the reason a year is requested again
+    held_back = False  # whether the protected hours have been reported
+
+    def again(y: int, reason: str) -> None:
+        """Put the year back in line for a request. It is made at the top of the loop,
+        where the limit and the protected hours are looked at, never here."""
+        _check_attempts(jobs, y, reason)  # stop now, not when the request would be made
+        del pending[y]
+        waiting.insert(0, y)
+        why[y] = reason
+
     waiting: list[int] = []  # not requested yet
     jobs: dict = {}
     if need:
@@ -601,7 +619,16 @@ def cmd_run(
         _save_jobs(storage, jobs)
         _adopt_lost_requests(ewds, storage, version, jobs, waiting, pending)
     while todo:
-        if waiting and len(pending) < max_queued:
+        protected = bool(
+            protected_utc and protected_utc[0] <= _now().time() < protected_utc[1]
+        )
+        if waiting and protected and not held_back:
+            log.info(
+                f"no request between {protected_utc[0]:%H:%M} and {protected_utc[1]:%H:%M} "
+                f"UTC, when monitoring needs the key: {len(waiting)} year(s) wait"
+            )
+        held_back = protected and bool(waiting)
+        if waiting and not protected and len(pending) < max_queued:
             held = {e["request_id"] for e in pending.values()}
             others = [
                 a
@@ -616,7 +643,7 @@ def cmd_run(
                 )
             while waiting and room > 0:
                 y = waiting.pop(0)
-                pending[y] = _submit(ewds, storage, version, jobs, y, "new")
+                pending[y] = _submit(ewds, storage, version, jobs, y, why.pop(y, "new"))
                 room -= 1
         progressed = False
         for y in list(todo):
@@ -633,14 +660,11 @@ def cmd_run(
                             "is still in the key's list at EWDS, polling again"
                         )
                         continue
-                    pending[y] = _submit(
-                        ewds,
-                        storage,
-                        version,
-                        jobs,
+                    again(
                         y,
                         f"request {e['request_id']} in the ledger is not visible to this key",
                     )
+                    progressed = True
                     continue
                 status = job.get("status")
                 # a request waits in the queue for as long as EWDS is busy (hours, on a
@@ -667,28 +691,22 @@ def cmd_run(
                     del pending[y]
                     progressed = True
                 elif status in _DEAD:
-                    pending[y] = _submit(
-                        ewds,
-                        storage,
-                        version,
-                        jobs,
+                    again(
                         y,
                         f"request {e['request_id']} {status}: {str(job.get('metadata', ''))[:300]}",
                     )
+                    progressed = True
                     continue
                 elif running_h > ewds_timeout_h:
                     # dismissed first: left there it would go on running, for nobody,
                     # ahead of the new request and of everyone else on the key
                     ewds.dismiss(e["request_id"])
-                    pending[y] = _submit(
-                        ewds,
-                        storage,
-                        version,
-                        jobs,
+                    again(
                         y,
                         f"request {e['request_id']} has been running for {running_h:.1f} h, "
                         "dismissed",
                     )
+                    progressed = True
                     continue
                 else:
                     if queued_h > ewds_timeout_h and e["request_id"] not in slow:
@@ -941,6 +959,29 @@ def _flag(value: str) -> bool:
     raise argparse.ArgumentTypeError(f"expected true or false, got {value!r}")
 
 
+# No request from half an hour before the first monitoring job asks EWDS for the day's
+# forecast (10:00 UTC) until the last one has stopped waiting for it (16:00 UTC): two
+# requests of about nine minutes made by 09:30 are done by 10:00.
+PROTECTED_UTC = "09:30-16:00"
+
+
+def _hours(value: str) -> tuple[dt.time, dt.time] | None:
+    """'HH:MM-HH:MM' as two UTC times, or None for 'none'."""
+    if value.lower() == "none":
+        return None
+    try:
+        start, end = (dt.time.fromisoformat(x) for x in value.split("-"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected HH:MM-HH:MM or none, got {value!r}"
+        ) from None
+    if start >= end:
+        raise argparse.ArgumentTypeError(
+            f"the first time must be before the second, got {value!r}"
+        )
+    return start, end
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Mirror the GloFAS consolidated reanalysis from EWDS as one (cell, time) Zarr."
@@ -1020,6 +1061,14 @@ def _parser() -> argparse.ArgumentParser:
             help="requests kept at EWDS at a time; others on the same key wait behind these",
         )
         sp.add_argument(
+            "--protected-hours",
+            type=_hours,
+            default=_hours(PROTECTED_UTC),
+            metavar="HH:MM-HH:MM",
+            help="UTC hours in which no request is made, because monitoring jobs need "
+            f"the key then. Default {PROTECTED_UTC}. 'none' makes requests at any hour",
+        )
+        sp.add_argument(
             "--ewds-timeout-h",
             type=float,
             default=6.0,
@@ -1070,6 +1119,7 @@ def main(argv=None) -> int:
             do_load=False,
             ewds_timeout_h=a.ewds_timeout_h,
             max_queued=a.max_queued,
+            protected_utc=a.protected_hours,
         )
     elif a.cmd == "load":
         cmd_load(
@@ -1088,6 +1138,7 @@ def main(argv=None) -> int:
             ewds_timeout_h=a.ewds_timeout_h,
             allow_short_last=a.allow_short_last_year,
             max_queued=a.max_queued,
+            protected_utc=a.protected_hours,
         )
     elif a.cmd == "status":
         cmd_status(storage, version, years)

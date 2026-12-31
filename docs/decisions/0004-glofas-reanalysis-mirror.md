@@ -46,7 +46,8 @@ The choices inside that layout:
 * **Checks before writing.** The file's days must be consecutive and be that year's; its coordinates must equal the index's; its missing values must be exactly the sea cells. A file that fails is not loaded and gets no record.
 * **Resumable by ledger.** The request id, the downloaded file and the load record are each written when their step ends. A stopped run is started again with the same years.
 * **On the dev blob first.** The v4 store is on dev, and v5 is loaded there too. The pipeline takes `--mode prod`, but whether a prod copy is wanted is not decided here.
-* **At most two requests at EWDS at a time**, and three requests per year before the run stops. The key is shared with daily monitoring, and EWDS serves a key one request at a time.
+* **At most two requests at EWDS at a time**, and three requests per year before the run stops. The key is shared with daily monitoring, and EWDS serves a key one request at a time. The two are counted from the key's own list at EWDS, not from what one run made, so other runs and the other version count too. A request is sent once: the Copernicus client's own retry is turned off, because a repeated submit can leave a request at EWDS that nothing knows about.
+* **No request between 09:30 and 16:00 UTC** unless asked for. Monitoring jobs ask the same key for the day's forecast from 10:00 and stop waiting by 16:00 (issue 96).
 
 ### Consequences
 

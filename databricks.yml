@@ -276,7 +276,9 @@ resources:
             # The same single-node policy as the jobs above; it injects the blob
             # tokens and the Copernicus key (CDSAPI_KEY) the run uses. That key
             # is shared: the run keeps at most two requests at Copernicus at a
-            # time (--max-queued), so others on the key wait behind those two.
+            # time (--max-queued), so others on the key wait behind those two,
+            # and makes none between 09:30 and 16:00 UTC (--protected-hours),
+            # when monitoring jobs need the key.
             policy_id: "0017962FF5D1E3B9"
             apply_policy_default_values: true
             # 17.3 LTS, not the 18.x of the jobs above: it is the runtime the v4

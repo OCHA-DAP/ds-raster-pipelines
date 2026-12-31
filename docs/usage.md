@@ -67,7 +67,9 @@ Commands:
 - `static`: download ECMWF's upstream-area and drain-direction maps and build the cell index. Skips what is there.
 - `init`: create the empty store. Does nothing if it exists.
 - `run --start-year YEAR --end-year YEAR`: for each year, request it from Copernicus, save the file, load it into the store and record it. Every step is skipped if already done, so a stopped run is started again with the same years.
-  - `--max-queued N`: requests kept at Copernicus at a time (default 2). The key is shared, and Copernicus serves one request per key at a time.
+  - `--max-queued N`: the mirror's requests kept at Copernicus at a time (default 2). The key is shared, and Copernicus serves one request per key at a time. The count is read from Copernicus, so it includes other runs and the other GloFAS version.
+  - `--protected-hours HH:MM-HH:MM`: UTC hours in which no request is made, because monitoring jobs need the key then (default 09:30-16:00). Requests made before are still collected. `none` makes requests at any hour.
+  - `--ewds-timeout-h H`: a request that has been running for longer than this is dismissed and made again (default 6). One still waiting in the queue is left there.
   - `--allow-short-last-year`: accept an end year whose file stops before 1 January (the last year of the product).
   - `--href URL`: use a result link Copernicus already holds, for one year, and request nothing.
 - `fetch`, `load`: the two halves of `run`.

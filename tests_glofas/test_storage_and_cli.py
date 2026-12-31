@@ -1,5 +1,6 @@
 """Storage back ends, the command line, and the Databricks job's library list."""
 
+import datetime as dt
 import re
 import tomllib
 from pathlib import Path
@@ -121,6 +122,24 @@ def test_short_last_year_flag_takes_true_or_false_as_text():
     assert parse("--allow-short-last-year", "false") is False
     with pytest.raises(SystemExit):
         parse("--allow-short-last-year", "maybe")
+
+
+def test_requests_are_held_back_in_the_monitoring_hours_unless_told_otherwise():
+    """The job starts `run` with no such option, so the default is what protects
+    the monitoring jobs on the shared key. Turning it off has to be written out."""
+    run = ["run", "--version", "v5", "--start-year", "1980", "--end-year", "1981"]
+    default = mirror._parser().parse_args(run).protected_hours
+    assert default == (dt.time(9, 30), dt.time(16, 0))
+    assert (
+        mirror._parser().parse_args(run + ["--protected-hours", "none"]).protected_hours
+        is None
+    )
+    assert mirror._parser().parse_args(
+        run + ["--protected-hours", "20:00-21:30"]
+    ).protected_hours == (dt.time(20, 0), dt.time(21, 30))
+    for bad in ("16:00-09:30", "10-16-18", "morning"):
+        with pytest.raises(SystemExit):
+            mirror._parser().parse_args(run + ["--protected-hours", bad])
 
 
 def test_main_runs_a_command_on_local_storage(tmp_path):
