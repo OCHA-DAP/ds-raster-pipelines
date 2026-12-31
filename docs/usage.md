@@ -80,6 +80,30 @@ Commands:
 
 A year takes about 10 minutes at Copernicus, plus the queue, and about 10 minutes to load. On Databricks the job is `GloFAS Reanalysis Mirror` in `databricks.yml`.
 
+## GloFAS reforecast mirror
+
+The reforecast (the forecast re-run for past dates) has its own entry point, in the same environment as the reanalysis mirror:
+
+```
+uv run --group glofas python run_glofas_reforecast.py <command> [options]
+```
+
+- `--mode {local,dev,prod}`: where the mirror is kept (default: local)
+- `--reference-year YEAR`: the year the reforecasts were produced in (default 2026). They cover the 20 years before it, and a store holds one reference year only.
+
+Commands:
+
+- `static`: take the cells with at least 250 km² upstream from the reanalysis mirror's cell index. The reanalysis mirror of the same version must exist.
+- `init`: create the empty store. Does nothing if it exists.
+- `run --key-secret SCOPE/NAME [--first MM-DD] [--last MM-DD]`: for each start date, request it from Copernicus, save the zip, check it, load it into the store and record it. Every step is skipped if already done, so a stopped run is started again with the same dates. Start dates are the 1st, 5th, 9th ... 29th of each month.
+  - `--key-secret` is required. It names the Databricks secret that holds the Copernicus key to use. The reforecast never runs on the shared team key, because one request holds a key for about 1 hour 45 minutes.
+  - Only start dates Copernicus lists for the reference year are requested. The others are reported and left for a later run.
+  - `--max-queued N`: requests kept at Copernicus at a time (default 2).
+- `load`: load zips already in storage, for a rebuild.
+- `status`: per start date, the request, the zip and the load record.
+
+It needs a node with 64 GB of memory and about 50 GB of free local disk: one start date is assembled in memory before it is written. See `docs/decisions/0006-glofas-reforecast-mirror.md`.
+
 ## Examples
 
 1. Run ERA5 pipeline in local mode for years 2020-2022:
