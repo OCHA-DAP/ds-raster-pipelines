@@ -1,10 +1,11 @@
 # Databricks Asset Bundle for ds-raster-pipelines.
 #
-# This bundle defines THREE manual jobs. Two are fed from the ECMWF MARS archive:
+# This bundle defines FOUR manual jobs. Two are fed from the ECMWF MARS archive:
 # the backfill of SEAS5 2 metre temperature, and the fill of the member store
-# with SEAS5 precipitation members. The third mirrors the GloFAS reanalysis from
-# the Copernicus Early Warning Data Store; it has its own entry point and its
-# own libraries (see its comments). The four scheduled jobs of this repo (Run ERA5,
+# with SEAS5 precipitation members. The other two mirror the GloFAS reanalysis
+# and the GloFAS reforecast from the Copernicus Early Warning Data Store; they
+# have their own entry points and their own libraries (see their comments). The
+# reforecast job needs its own Copernicus key. The four scheduled jobs of this repo (Run ERA5,
 # Run SEAS5, Run IMERG, Run FloodScan) are still configured in the workspace UI
 # and are NOT managed here; deploying this bundle does not touch them.
 #
@@ -417,6 +418,172 @@ resources:
               - "{{job.parameters.start_year}}"
               - --end-year
               - "{{job.parameters.end_year}}"
+          libraries: *glofas_libraries
+          timeout_seconds: 3600
+          max_retries: 0
+
+    # ---------------------------------------------------------------------------
+    # GloFAS reforecast mirror: the forecast re-run for past dates, which is what
+    # a trigger's skill is measured on. One start date per Copernicus request
+    # (about 1 h 45 min in the queue, a 25 GB zip), loaded into
+    # global/glofas/v5/reforecast/q.zarr for the cells with at least 250 km2
+    # upstream. See docs/decisions/0006-glofas-reforecast-mirror.md.
+    # ---------------------------------------------------------------------------
+    glofas_reforecast_mirror:
+      name: GloFAS Reforecast Mirror
+      description: >-
+        Mirror the GloFAS reforecast from the
+        [Copernicus Early Warning Data Store](https://ewds.climate.copernicus.eu/datasets/cems-glofas-reforecast)
+        into one Zarr store (global/glofas/v5/reforecast/q.zarr). One request per
+        start date; rerun with the same dates to resume. Needs its own Copernicus
+        key in a Databricks secret: it never runs on the shared key.
+
+      tags:
+        databricks: job
+        type: dataset-ingest
+        kb: raster-pipelines
+        output_blob: global/glofas
+
+      permissions:
+        - group_name: dsci
+          level: CAN_MANAGE
+
+      git_source:
+        git_provider: gitHub
+        git_url: https://github.com/OCHA-DAP/ds-raster-pipelines.git
+        git_branch: ${var.git_branch}
+
+      # Run by hand, one run at a time.
+      max_concurrent_runs: 1
+
+      webhook_notifications:
+        on_failure:
+          - id: 395c611c-b698-48ce-a778-52a787a50db8
+
+      parameters:
+        - name: mode
+          default: ${var.mode}
+        # The year the reforecasts were produced in. They cover the 20 years
+        # before it, and a store holds one reference year only.
+        - name: reference_year
+          default: "2026"
+        # Start dates as MM-DD: the 1st, 5th, 9th ... 29th of each month.
+        - name: first
+          default: "01-01"
+        - name: last
+          default: "12-29"
+        # The Databricks secret (scope/name) holding the Copernicus key to use.
+        # No default: without it the run stops before it requests anything. A
+        # reforecast request holds a key for almost two hours, which the
+        # monitoring jobs on the shared key cannot wait out.
+        - name: key_secret
+          default: ""
+        # EWDS can answer a request for one GloFAS version with the files of two
+        # (seen 1 January 2027: a v4.0 pair beside the v5.0 pair, in a zip twice
+        # the size). "false" stops at such a zip. "true" loads the wanted
+        # version's pair, leaves the others unread and names them in the record.
+        - name: allow_other_versions
+          default: "false"
+
+      job_clusters:
+        - job_cluster_key: main
+          new_cluster:
+            policy_id: "0017962FF5D1E3B9"
+            apply_policy_default_values: true
+            spark_version: "17.3.x-scala2.13"
+            # 64 GB of memory and 300 GB of local disk. One start date is 19 GB
+            # in memory, and its zip and the two files in it need about 50 GB
+            # of disk; the 14 GB node of the other jobs cannot hold it.
+            node_type_id: "Standard_E8ads_v5"
+            # A spot machine when one is to be had, as the policy's default is. An
+            # eviction costs one load at most (under an hour): the request stays
+            # at Copernicus or its zip is already in bronze, and the next run
+            # carries on from the records.
+            data_security_mode: SINGLE_USER
+            cluster_log_conf:
+              dbfs:
+                destination: dbfs:/cluster-logs
+
+      tasks:
+        - task_key: static
+          job_cluster_key: main
+          spark_python_task:
+            python_file: run_glofas_reforecast.py
+            source: GIT
+            parameters:
+              - static
+              - --reference-year
+              - "{{job.parameters.reference_year}}"
+              - --mode
+              - "{{job.parameters.mode}}"
+          libraries: *glofas_libraries
+          timeout_seconds: 3600
+          max_retries: 0
+
+        - task_key: init
+          depends_on:
+            - task_key: static
+          job_cluster_key: main
+          spark_python_task:
+            python_file: run_glofas_reforecast.py
+            source: GIT
+            parameters:
+              - init
+              - --reference-year
+              - "{{job.parameters.reference_year}}"
+              - --mode
+              - "{{job.parameters.mode}}"
+          libraries: *glofas_libraries
+          timeout_seconds: 3600
+          max_retries: 0
+
+        - task_key: run
+          depends_on:
+            - task_key: init
+          job_cluster_key: main
+          spark_python_task:
+            python_file: run_glofas_reforecast.py
+            source: GIT
+            parameters:
+              - run
+              - --reference-year
+              - "{{job.parameters.reference_year}}"
+              - --mode
+              - "{{job.parameters.mode}}"
+              - --first
+              - "{{job.parameters.first}}"
+              - --last
+              - "{{job.parameters.last}}"
+              - --key-secret
+              - "{{job.parameters.key_secret}}"
+              - --allow-other-versions
+              - "{{job.parameters.allow_other_versions}}"
+          libraries: *glofas_libraries
+          # 8 days. The whole calendar is 95 requests of about 1 h 45 min, about
+          # a week. A run that stops loses nothing: the request ids, the
+          # downloaded zips and the loaded start dates are all recorded, and the
+          # next run with the same dates carries on.
+          timeout_seconds: 691200
+          max_retries: 0           # a retry would start while requests are still queued
+
+        - task_key: status
+          depends_on:
+            - task_key: run
+          run_if: ALL_DONE
+          job_cluster_key: main
+          spark_python_task:
+            python_file: run_glofas_reforecast.py
+            source: GIT
+            parameters:
+              - status
+              - --reference-year
+              - "{{job.parameters.reference_year}}"
+              - --mode
+              - "{{job.parameters.mode}}"
+              - --first
+              - "{{job.parameters.first}}"
+              - --last
+              - "{{job.parameters.last}}"
           libraries: *glofas_libraries
           timeout_seconds: 3600
           max_retries: 0

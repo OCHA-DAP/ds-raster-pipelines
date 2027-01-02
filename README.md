@@ -49,6 +49,16 @@ This pipeline has its own entry point and its own Python environment. See [GloFA
 
 </details>
 
+### 6. GloFAS river discharge reforecast
+
+<details>
+
+The GloFAS reforecast is the forecast re-run for past dates: for each of 95 start dates in the calendar, the forecast started on that day in each of the last 20 years, with 11 members. It is what the skill of a forecast-based trigger is measured on. It is downloaded from the [Copernicus Early Warning Data Store](https://ewds.climate.copernicus.eu/datasets/cems-glofas-reforecast), one start date per request, and stored as one Zarr store (`global/glofas/v5/reforecast/q.zarr`) holding lead times 1 to 15 days for the cells with at least 250 km² upstream. Cells keep their numbers from the reanalysis mirror.
+
+It runs in the GloFAS environment, through `run_glofas_reforecast.py`, and needs its own Copernicus key: see the [usage guide](docs/usage.md) and [ADR 0006](docs/decisions/0006-glofas-reforecast-mirror.md).
+
+</details>
+
 ## Usage
 
 All pipelines but GloFAS can be run as a CLI, via the `run_pipeline.py` entrypoint. GloFAS is run via `run_glofas_mirror.py`. For detailed usage instructions and options, see our [Pipeline Usage Guide](docs/usage.md).
