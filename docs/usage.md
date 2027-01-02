@@ -99,6 +99,7 @@ Commands:
   - `--key-secret` is required. It names the Databricks secret that holds the Copernicus key to use. The reforecast never runs on the shared team key, because one request holds a key for about 1 hour 45 minutes.
   - Only start dates Copernicus lists for the reference year are requested. The others are reported and left for a later run.
   - `--max-queued N`: requests kept at Copernicus at a time (default 2).
+  - `--allow-other-versions`: load a zip that also holds files of another GloFAS version. Copernicus can answer a request for one version with the files of two: on 1 January 2027 a request for version 5 came back with a v4.0 pair beside the v5.0 pair, in a zip twice the size. Without this flag the run stops at such a zip and leaves it in storage. With it, the v5.0 pair is loaded, the other files stay in the zip unread, and the load record names them. Also on `load`.
 - `load`: load zips already in storage, for a rebuild.
 - `status`: per start date, the request, the zip and the load record.
 

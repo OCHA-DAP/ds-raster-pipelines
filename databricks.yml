@@ -478,6 +478,12 @@ resources:
         # monitoring jobs on the shared key cannot wait out.
         - name: key_secret
           default: ""
+        # EWDS can answer a request for one GloFAS version with the files of two
+        # (seen 1 January 2027: a v4.0 pair beside the v5.0 pair, in a zip twice
+        # the size). "false" stops at such a zip. "true" loads the wanted
+        # version's pair, leaves the others unread and names them in the record.
+        - name: allow_other_versions
+          default: "false"
 
       job_clusters:
         - job_cluster_key: main
@@ -550,6 +556,8 @@ resources:
               - "{{job.parameters.last}}"
               - --key-secret
               - "{{job.parameters.key_secret}}"
+              - --allow-other-versions
+              - "{{job.parameters.allow_other_versions}}"
           libraries: *glofas_libraries
           # 8 days. The whole calendar is 95 requests of about 1 h 45 min, about
           # a week. A run that stops loses nothing: the request ids, the

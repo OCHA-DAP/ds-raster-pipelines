@@ -105,9 +105,19 @@ def write_member(
     return path
 
 
-def make_zip(path, folder, cfg=CFG, start=START, control=None, perturbed=None):
+# The v4.0 pair EWDS put beside the v5.0 pair on 1 January 2027, in a zip of a request
+# that named version 5 only.
+V4_PAIR = (
+    ("data_version-4.0-operational_control.nc", "control"),
+    ("data_version-4.0-operational_perturbed.nc", "perturbed"),
+)
+
+
+def make_zip(path, folder, cfg=CFG, start=START, control=None, perturbed=None, also=()):
     """The zip EWDS serves for a start date. `control` and `perturbed` are keyword
-    arguments for write_member, to make one of the two files wrong."""
+    arguments for write_member, to make one of the two files wrong. `also` is more
+    files to put in the zip, as (file name, kind) pairs. Their values are 5000 above
+    the real ones, so a store loaded from the wrong file shows it."""
     names = {
         "control": "data_version-5.0-expver5_control.nc",
         "perturbed": "data_version-5.0-expver5_perturbed.nc",
@@ -119,6 +129,17 @@ def make_zip(path, folder, cfg=CFG, start=START, control=None, perturbed=None):
                 continue  # leave this file out of the zip
             f = write_member(folder / names[kind], cfg, start, kind, **(kwargs or {}))
             z.write(f, names[kind])
+        for name, kind in also:
+            members = [0] if kind == "control" else list(range(1, cfg.n_members))
+            f = write_member(
+                folder / name,
+                cfg,
+                start,
+                kind,
+                values=member_values(cfg, members) + 5000,
+                label="v4.0" if "version-4.0" in name else "v5.0",
+            )
+            z.write(f, name)
     return path
 
 

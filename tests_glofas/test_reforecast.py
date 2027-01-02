@@ -16,6 +16,7 @@ from tiny_glofas import LAND, LAT, N_COLS
 from tiny_reforecast import (
     CFG,
     START,
+    V4_PAIR,
     block,
     make_zip,
     member_values,
@@ -256,6 +257,95 @@ def test_zip_is_archived_only_after_the_record_is_written(store, tmp_path, monke
     put_bronze(store, tmp_path)
     reforecast.cmd_load(store, CFG, [START])
     assert seen == [(CFG.bronze(START), True)]
+
+
+def test_zip_with_another_versions_files_is_refused_unless_allowed(
+    store, tmp_path, monkeypatch
+):
+    """On 1 January 2027 EWDS answered a request for version 5 with four files: the
+    v5.0 pair and a v4.0 pair for the same start date. Nobody asked for the v4.0 pair,
+    so such a zip stops the load until someone allows it. Once allowed, the store holds
+    the v5.0 values, the v4.0 files are never taken out of the zip, and the record
+    names them."""
+    extracted = []
+    real = reforecast.zipfile.ZipFile.extract
+    monkeypatch.setattr(
+        reforecast.zipfile.ZipFile,
+        "extract",
+        lambda self, name, folder: extracted.append(name) or real(self, name, folder),
+    )
+    put_bronze(store, tmp_path, also=V4_PAIR)
+    with pytest.raises(ValueError, match="files of another GloFAS version"):
+        reforecast.cmd_load(store, CFG, [START])
+    _nothing_loaded(store)
+    assert extracted == []
+    reforecast.cmd_load(store, CFG, [START], allow_other_versions=True)
+    assert np.array_equal(
+        _q(store)[:, reforecast.START_DATES.index(START)], _expected()
+    )
+    assert all("version-5.0" in n for n in extracted) and len(extracted) == 2
+    record = reforecast.loaded_starts(store)[START]
+    assert record["other_version_files"] == [n for n, _ in V4_PAIR]
+
+
+def test_record_says_when_the_zip_held_nothing_else(store, tmp_path):
+    put_bronze(store, tmp_path)
+    reforecast.cmd_load(store, CFG, [START])
+    assert reforecast.loaded_starts(store)[START]["other_version_files"] == []
+
+
+@pytest.mark.parametrize(
+    "zip_files, message",
+    [
+        # the wanted version is not in the zip at all
+        (
+            {"control": False, "perturbed": False, "also": V4_PAIR},
+            "expected one control and one perturbed netCDF file of GloFAS v5.0",
+        ),
+        # two files both claim to be the v5.0 control run
+        (
+            {"also": (("data_version-5.0-other_control.nc", "control"),)},
+            "expected one control and one perturbed netCDF file of GloFAS v5.0",
+        ),
+        # a file whose name says neither its version nor which of the two it is
+        ({"also": (("something_else.nc", "control"),)}, "names this does not know"),
+    ],
+)
+def test_allowing_other_versions_does_not_allow_anything_else(
+    store, tmp_path, zip_files, message
+):
+    """The flag lets one thing through: complete extra files of another version. A zip
+    without exactly one v5.0 control and one v5.0 perturbed file, or with a file that
+    cannot be told apart by name, is still refused."""
+    put_bronze(store, tmp_path, **zip_files)
+    with pytest.raises(ValueError, match=message):
+        reforecast.cmd_load(store, CFG, [START], allow_other_versions=True)
+    _nothing_loaded(store)
+
+
+def test_run_passes_the_permission_on_to_the_load(store, tmp_path):
+    """The job goes through `run`, not `load`: a zip already in bronze with a v4.0 pair
+    in it stops the run by default and loads when the run is told to allow it. No
+    request is made either way, so no Copernicus key is needed."""
+    put_bronze(store, tmp_path, also=V4_PAIR)
+    with pytest.raises(ValueError, match="files of another GloFAS version"):
+        reforecast.cmd_run(store, CFG, [START], archive=False)
+    _nothing_loaded(store)
+    reforecast.cmd_run(store, CFG, [START], archive=False, allow_other_versions=True)
+    assert START in reforecast.loaded_starts(store)
+
+
+def test_flag_reads_the_text_a_job_parameter_sends():
+    """Databricks passes every job parameter as text, so the job always sends
+    --allow-other-versions with "true" or "false" after it."""
+    parse = reforecast._parser().parse_args
+    run = ["run", "--key-secret", "scope/name"]
+    assert parse(run).allow_other_versions is False
+    assert (
+        parse(run + ["--allow-other-versions", "false"]).allow_other_versions is False
+    )
+    assert parse(run + ["--allow-other-versions", "true"]).allow_other_versions is True
+    assert parse(["load", "--allow-other-versions"]).allow_other_versions is True
 
 
 # ---------------------------------------------------------------- requests
@@ -527,3 +617,27 @@ def test_main_builds_and_reports_on_local_storage(ready, monkeypatch, capsys):
     with pytest.raises(ValueError, match="is after --last"):
         reforecast.main(["status", "--first", "08-09", "--last", "08-01"] + args)
     assert N_COLS == 8  # the grid these tests were written for
+
+
+def test_main_hands_the_flag_to_run_and_to_load(store, tmp_path, monkeypatch):
+    """The Databricks job starts `main`, so the flag has to get from the command line
+    into the run and the load. A zip with a v4.0 pair in it is in storage already, so
+    neither makes a request."""
+    monkeypatch.setattr(reforecast, "Reforecast", lambda reference_year: CFG)
+    where = ["--local-dir", str(store.base_dir)]
+    one = ["--first", START, "--last", START]
+    run = ["run", "--key-secret", "scope/name"]
+    put_bronze(store, tmp_path, also=V4_PAIR)
+    with pytest.raises(ValueError, match="files of another GloFAS version"):
+        reforecast.main(run + one + where + ["--allow-other-versions", "false"])
+    with pytest.raises(ValueError, match="files of another GloFAS version"):
+        reforecast.main(["load"] + one + where)
+    _nothing_loaded(store)
+    reforecast.main(run + one + where + ["--allow-other-versions", "true"])
+    assert list(reforecast.loaded_starts(store)) == [START]
+    put_bronze(store, tmp_path, start="08-05", also=V4_PAIR)
+    reforecast.main(
+        ["load", "--first", "08-05", "--last", "08-05", "--allow-other-versions"]
+        + where
+    )
+    assert sorted(reforecast.loaded_starts(store)) == [START, "08-05"]

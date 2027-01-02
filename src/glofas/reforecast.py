@@ -35,6 +35,7 @@ import io
 import json
 import logging
 import pathlib
+import re
 import sys
 import tempfile
 import time
@@ -516,25 +517,73 @@ def _scratch_dir() -> str | None:
     return str(local) if local.is_dir() else None
 
 
-def _unzip(zip_path, folder: str) -> tuple[pathlib.Path, pathlib.Path]:
-    """Extract the two files of a start date and say which is which."""
+# The names EWDS gives the files of a start date: data_version-5.0-expver5_control.nc
+_ZIP_NAME = re.compile(
+    r"data_version-(?P<version>\d+(?:\.\d+)*)-[^_/]+_(?P<kind>control|perturbed)\.nc"
+)
+
+
+def _unzip(
+    zip_path, folder: str, label: str | None, allow_other_versions: bool = False
+) -> tuple[pathlib.Path, pathlib.Path, list[str]]:
+    """Extract the control and the perturbed file of GloFAS `label` ('v5.0') and say
+    which is which. Also returns the names of the files of other versions in the zip.
+
+    EWDS can answer a request for one version with the files of two: on 1 January
+    2027 a request for version_5_0 came back with a v4.0 pair beside the v5.0 pair.
+    Such a zip is refused unless `allow_other_versions` is set. Then the other
+    version's files stay in the zip, unread.
+    """
     with zipfile.ZipFile(zip_path) as z:
         names = [n for n in z.namelist() if n.endswith(".nc")]
-        control = [n for n in names if "control" in n]
-        perturbed = [n for n in names if "perturbed" in n]
-        if len(names) != 2 or len(control) != 1 or len(perturbed) != 1:
+        parsed = {n: _ZIP_NAME.fullmatch(n) for n in names}
+        unknown = [n for n in names if parsed[n] is None]
+        if unknown:
             raise ValueError(
-                "expected one control and one perturbed netCDF file in the zip, found "
+                f"netCDF files in the zip with names this does not know: {unknown}. "
+                f"The zip holds {z.namelist()}"
+            )
+        wanted = [
+            n for n in names if label is None or "v" + parsed[n]["version"] == label
+        ]
+        others = [n for n in names if n not in wanted]
+        control = [n for n in wanted if parsed[n]["kind"] == "control"]
+        perturbed = [n for n in wanted if parsed[n]["kind"] == "perturbed"]
+        if len(control) != 1 or len(perturbed) != 1:
+            raise ValueError(
+                "expected one control and one perturbed netCDF file "
+                f"{'of GloFAS ' + label + ' ' if label else ''}in the zip, found "
                 f"{z.namelist()}"
+            )
+        if others and not allow_other_versions:
+            raise ValueError(
+                f"the zip also holds files of another GloFAS version: {others}. Only "
+                f"{label} was asked for. --allow-other-versions loads the {label} pair "
+                "and leaves these in the zip, unread"
+            )
+        if others:
+            log.warning(
+                f"the zip also holds files of another GloFAS version, left unread: "
+                f"{others}"
             )
         z.extract(control[0], folder)
         z.extract(perturbed[0], folder)
-    return pathlib.Path(folder, control[0]), pathlib.Path(folder, perturbed[0])
+    return pathlib.Path(folder, control[0]), pathlib.Path(folder, perturbed[0]), others
 
 
-def cmd_load(storage, cfg: Reforecast, starts: list[str], archive: bool = True) -> None:
+def cmd_load(
+    storage,
+    cfg: Reforecast,
+    starts: list[str],
+    archive: bool = True,
+    allow_other_versions: bool = False,
+) -> None:
     """Load start dates from bronze into the store, then move their zip to the Archive
-    tier. A start date that has a record is skipped."""
+    tier. A start date that has a record is skipped.
+
+    A zip that also holds files of another GloFAS version is refused unless
+    `allow_other_versions` is set; the record then names the files left unread.
+    """
     check_starts(starts)
     idx = load_index(storage)
     root = zarr.open_group(storage.zarr_store(), mode="r+")
@@ -552,11 +601,14 @@ def cmd_load(storage, cfg: Reforecast, starts: list[str], archive: bool = True) 
             continue
         with tempfile.TemporaryDirectory(dir=_scratch_dir()) as folder:
             with storage.on_disk(cfg.bronze(start)) as zip_path:
-                control, perturbed = _unzip(zip_path, folder)
+                control, perturbed, others = _unzip(
+                    zip_path, folder, cfg.file_label, allow_other_versions
+                )
             # the zip is off the local disk again before the store's array is filled
             rec = load_start_files(control, perturbed, cfg, start, q, idx)
         entry = mirror._ledger_entry(mirror._jobs(storage), start)
         rec["request_id"] = entry["request_id"] if entry else None
+        rec["other_version_files"] = others
         storage.write_bytes(
             f"q.zarr/_loaded/{start}.json", json.dumps(rec, indent=1).encode()
         )
@@ -580,6 +632,7 @@ def cmd_run(
     ewds_timeout_h: float = 12.0,
     do_load: bool = True,
     archive: bool = True,
+    allow_other_versions: bool = False,
     constraints: list[dict] | None = None,
     ewds=None,
 ) -> None:
@@ -604,6 +657,9 @@ def cmd_run(
 
     `key_secret` ('scope/name') is the Databricks secret holding the Copernicus key. It
     is required: this never runs on the team's shared key.
+
+    `allow_other_versions` loads a zip that also holds another GloFAS version's files
+    (see _unzip). Without it the run stops at such a zip, which stays in bronze.
     """
     check_starts(starts)
     if max_queued < 1:
@@ -791,7 +847,13 @@ def cmd_run(
                     continue
             if s not in pending and storage.size(cfg.bronze(s)):
                 if do_load:
-                    cmd_load(storage, cfg, [s], archive=archive)
+                    cmd_load(
+                        storage,
+                        cfg,
+                        [s],
+                        archive=archive,
+                        allow_other_versions=allow_other_versions,
+                    )
                 todo.remove(s)
                 progressed = True
         if todo and not progressed:
@@ -865,6 +927,17 @@ def _parser() -> argparse.ArgumentParser:
         metavar="MM-DD",
         help="Last start date, included",
     )
+    other = argparse.ArgumentParser(add_help=False)
+    other.add_argument(
+        "--allow-other-versions",
+        nargs="?",
+        const=True,
+        default=False,
+        type=mirror._flag,
+        help="Load a zip that also holds files of another GloFAS version: the wanted "
+        "version's pair is loaded, the others stay in the zip unread and are named in "
+        "the record. Without this such a zip is refused",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser(
         "static",
@@ -876,7 +949,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     run = sub.add_parser(
         "run",
-        parents=[common, span],
+        parents=[common, span, other],
         help="the pipeline: request, stream to bronze, load, record; rerun to resume",
     )
     run.add_argument(
@@ -900,7 +973,7 @@ def _parser() -> argparse.ArgumentParser:
         "it again; one still waiting in the queue is reported and left alone",
     )
     sub.add_parser(
-        "load", parents=[common, span], help="bronze -> store, for a rebuild"
+        "load", parents=[common, span, other], help="bronze -> store, for a rebuild"
     )
     sub.add_parser(
         "status",
@@ -950,9 +1023,10 @@ def main(argv=None) -> int:
             poll_s=a.poll,
             max_queued=a.max_queued,
             ewds_timeout_h=a.ewds_timeout_h,
+            allow_other_versions=a.allow_other_versions,
         )
     elif a.cmd == "load":
-        cmd_load(storage, cfg, starts)
+        cmd_load(storage, cfg, starts, allow_other_versions=a.allow_other_versions)
     elif a.cmd == "status":
         cmd_status(storage, cfg, starts)
     return 0
